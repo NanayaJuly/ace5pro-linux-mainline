@@ -13,6 +13,7 @@
 #include <dt-bindings/clock/qcom,sm8750-gpucc.h>
 #include <dt-bindings/clock/qcom,sm8750-tcsr.h>
 #include <dt-bindings/clock/qcom,sm8750-videocc.h>
+#include <dt-bindings/clock/qcom,evacc-sm8750.h>
 #include <dt-bindings/dma/qcom-gpi.h>
 #include <dt-bindings/firmware/qcom,scm.h>
 #include <dt-bindings/gpio/gpio.h>
@@ -2566,6 +2567,52 @@
 			dma-coherent;
 		};
 
+		ipa: ipa@3f40000 {
+			compatible = "qcom,sm8750-ipa";
+
+			iommus = <&apps_smmu 0x4a0 0x0>,
+				 <&apps_smmu 0x4a2 0x0>;
+			reg = <0 0x3f40000 0 0x10000>,
+			      <0 0x3f50000 0 0x5000>,
+			      <0 0x3e04000 0 0xfc000>;
+			reg-names = "ipa-reg",
+				    "ipa-shared",
+				    "gsi";
+
+			interrupts-extended = <&intc GIC_SPI 655 IRQ_TYPE_EDGE_RISING>,
+					      <&intc GIC_SPI 432 IRQ_TYPE_LEVEL_HIGH>,
+					      <&ipa_smp2p_in 0 IRQ_TYPE_EDGE_RISING>,
+					      <&ipa_smp2p_in 1 IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "ipa",
+					  "gsi",
+					  "ipa-clock-query",
+					  "ipa-setup-ready";
+
+			clocks = <&rpmhcc RPMH_IPA_CLK>;
+			clock-names = "core";
+
+			interconnects = <&aggre2_noc MASTER_IPA QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,
+					<&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &cnoc_main SLAVE_IPA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>;
+			interconnect-names = "memory",
+					     "config";
+
+			qcom,qmp = <&aoss_qmp>;
+
+			qcom,smem-states = <&ipa_smp2p_out 0>,
+					   <&ipa_smp2p_out 1>;
+			qcom,smem-state-names = "ipa-clock-enabled-valid",
+						"ipa-clock-enabled";
+
+			qcom,gsi-loader = "self";
+			memory-region = <&ipa_fw_mem>;
+
+			sram = <&ipa_modem_tables>;
+
+			status = "disabled";
+		};
+
 		remoteproc_mpss: remoteproc@4080000 {
 			compatible = "qcom,sm8750-mpss-pas";
 			reg = <0x0 0x04080000 0x0 0x10000>;
@@ -3455,6 +3502,80 @@
 			#clock-cells = <1>;
 			#reset-cells = <1>;
 			#power-domain-cells = <1>;
+		};
+
+		evacc: clock-controller@abf0000 {
+			compatible = "qcom,sm8750-evacc";
+			reg = <0x0 0x0abf0000 0x0 0x10000>;
+			clocks = <&gcc GCC_EVA_AHB_CLK>,
+				 <&bi_tcxo_div2>,
+				 <&bi_tcxo_ao_div2>,
+				 <&sleep_clk>;
+			power-domains = <&rpmhpd RPMHPD_MMCX>,
+					<&rpmhpd RPMHPD_MXC>;
+			required-opps = <&rpmhpd_opp_low_svs>,
+					<&rpmhpd_opp_low_svs>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+			#power-domain-cells = <1>;
+		};
+
+		cvp: cvp@ab00000 {
+			compatible = "qcom,sun-cvp";
+			reg = <0x0 0x0ab00000 0x0 0x100000>;
+			interrupts = <GIC_SPI 94 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+
+			clocks = <&gcc GCC_EVA_AXI0C_CLK>,
+				 <&gcc GCC_EVA_AXI0_CLK>,
+				 <&evacc EVA_CC_SLEEP_CLK>,
+				 <&evacc EVA_CC_MVS0C_FREERUN_CLK>,
+				 <&evacc EVA_CC_MVS0_FREERUN_CLK>,
+				 <&evacc EVA_CC_MVS0C_CLK>,
+				 <&evacc EVA_CC_MVS0_CLK>,
+				 <&evacc EVA_CC_MVS0_CLK_SRC>;
+			clock-names = "cvp_axi_clock", "core_axi_clock",
+				      "sleep_clk", "cvp_freerun_clk",
+				      "core_freerun_clk", "cvp_clk",
+				      "core_clk", "eva_cc_mvs0_clk_src";
+
+			interconnects = <&gem_noc MASTER_APPSS_PROC QCOM_ICC_TAG_ACTIVE_ONLY
+					 &config_noc SLAVE_EVA_CFG QCOM_ICC_TAG_ACTIVE_ONLY>,
+					<&mmss_noc MASTER_VIDEO_EVA QCOM_ICC_TAG_ALWAYS
+					 &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>;
+			interconnect-names = "eva-cfg", "eva-ddr";
+
+			power-domains = <&evacc EVA_CC_MVS0C_GDSC>,
+					<&evacc EVA_CC_MVS0_GDSC>,
+					<&rpmhpd RPMHPD_MXC>,
+					<&rpmhpd RPMHPD_MMCX>;
+			power-domain-names = "controller", "core", "mxc", "mmcx";
+
+			resets = <&evacc EVA_CC_MVS0C_CLK_ARES>;
+			reset-names = "cvp_core_reset";
+
+			memory-region = <&cvp_mem>;
+			firmware-name = "evass";
+			pas-id = <26>;
+			soc_ver = <0x20000>;
+			cache-slice-names = "cvpfw", "cvp";
+			status = "disabled";
+
+			eva_hlos: eva_hlos {
+				compatible = "qcom,msm-cvp,context-bank";
+				iommus = <&apps_smmu 0x1920 0x20>;
+				dma-coherent;
+			};
+
+			eva_sec_nonpixel: eva_sec_nonpixel {
+				compatible = "qcom,msm-cvp,context-bank";
+				iommus = <&apps_smmu 0x1924 0x20>;
+			};
+
+			eva_sec_pixel: eva_sec_pixel {
+				compatible = "qcom,msm-cvp,context-bank";
+				iommus = <&apps_smmu 0x1923 0x0>;
+			};
 		};
 
 		cci0: cci@ac7b000 {
@@ -6404,6 +6525,20 @@
 						remote-endpoint = <&tpda_aoss_in4>;
 					};
 				};
+			};
+		};
+
+		sram@14680000 {
+			compatible = "qcom,sm8750-imem", "syscon", "simple-mfd";
+			reg = <0 0x14680000 0 0x2c000>;
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			ranges = <0 0 0x14680000 0x2c000>;
+
+			ipa_modem_tables: modem-tables@3000 {
+				reg = <0x3000 0x2000>;
 			};
 		};
 
