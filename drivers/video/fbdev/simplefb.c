@@ -16,6 +16,7 @@
 #include <linux/clk.h>
 #include <linux/errno.h>
 #include <linux/fb.h>
+#include <linux/interconnect.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -309,6 +310,7 @@ static void simplefb_clocks_destroy(struct simplefb_par *par)
 	}
 
 	kfree(par->clks);
+	par->clks = NULL;
 }
 #else
 static int simplefb_clocks_get(struct simplefb_par *par,
@@ -422,6 +424,8 @@ static void simplefb_regulators_destroy(struct simplefb_par *par)
 	for (i = 0; i < par->regulator_count; i++)
 		if (par->regulators[i])
 			regulator_disable(par->regulators[i]);
+
+	par->regulators_enabled = false;
 }
 #else
 static int simplefb_regulators_get(struct simplefb_par *par,
@@ -526,6 +530,48 @@ static int simplefb_attach_genpds(struct simplefb_par *par,
 }
 #endif
 
+#if defined CONFIG_OF && defined CONFIG_INTERCONNECT
+/*
+ * The bootloader votes for the bandwidth its scanout needs. Once the
+ * interconnect providers sync their state those votes are dropped and the
+ * display controller underflows, so hold every listed path for as long as
+ * the framebuffer is in use. The bandwidth the boot mode needs is unknown,
+ * so request the peak.
+ */
+static int simplefb_attach_icc(struct simplefb_par *par,
+			       struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	int i, count, ret;
+
+	count = of_count_phandle_with_args(dev->of_node, "interconnects",
+					   "#interconnect-cells");
+	if (count < 0)
+		return 0;
+
+	/* Each path is a source and destination pair. */
+	for (i = 0; i < count / 2; i++) {
+		struct icc_path *path = devm_of_icc_get_by_index(dev, i);
+
+		if (IS_ERR(path))
+			return dev_err_probe(dev, PTR_ERR(path),
+					     "failed to get interconnect path %d\n", i);
+		ret = icc_set_bw(path, 0, UINT_MAX);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to vote interconnect path %d\n", i);
+	}
+
+	return 0;
+}
+#else
+static int simplefb_attach_icc(struct simplefb_par *par,
+			       struct platform_device *pdev)
+{
+	return 0;
+}
+#endif
+
 static int simplefb_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -616,6 +662,10 @@ static int simplefb_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto error_regulators;
 
+	ret = simplefb_attach_icc(par, pdev);
+	if (ret < 0)
+		goto error_regulators;
+
 	simplefb_clocks_enable(par, pdev);
 	simplefb_regulators_enable(par, pdev);
 
@@ -663,8 +713,21 @@ error_release_mem_region:
 static void simplefb_remove(struct platform_device *pdev)
 {
 	struct fb_info *info = platform_get_drvdata(pdev);
+	struct simplefb_par *par = info->par;
 
-	/* simplefb_destroy takes care of info cleanup */
+	/*
+	 * Release device-managed resources while &pdev->dev is still bound.
+	 * If a client holds /dev/fb0 open across aperture handover,
+	 * simplefb_destroy() is deferred until close(), after
+	 * devres_release_all() has freed par->genpds, par->genpd_links, and
+	 * par->regulators and purged device links. The clocks go here too,
+	 * so the teardown keeps simplefb_destroy()'s order.
+	 */
+	simplefb_regulators_destroy(par);
+	simplefb_clocks_destroy(par);
+	simplefb_detach_genpds(par);
+
+	/* simplefb_destroy takes care of remaining info cleanup */
 	unregister_framebuffer(info);
 }
 

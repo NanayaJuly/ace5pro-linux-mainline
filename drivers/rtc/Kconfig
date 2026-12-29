@@ -1863,6 +1863,16 @@ config RTC_DRV_PM8XXX
 	  To compile this driver as a module, choose M here: the
 	  module will be called rtc-pm8xxx.
 
+config RTC_DRV_QCOM_GLINK
+	tristate "Qualcomm PMIC GLINK RTC"
+	depends on QCOM_PMIC_GLINK
+	help
+	  Say Y here to enable support for the RTC exposed by the PMIC
+	  over the GLINK transport on Qualcomm platforms.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called rtc-qcom-glink.
+
 config RTC_DRV_TEGRA
 	tristate "NVIDIA Tegra Internal RTC driver"
 	depends on ARCH_TEGRA || COMPILE_TEST
@@ -1982,6 +1992,17 @@ config RTC_DRV_MT6397
 	  MediaTek(R) RTC driver.
 
 	  If you want to use MediaTek(R) RTC interface, select Y or M here.
+
+config RTC_DRV_MT6685
+	tristate "MediaTek MT6685 SPMI PMIC RTC"
+	depends on MFD_MTK_SPMI_PMIC || COMPILE_TEST
+	select REGMAP
+	help
+	  This enables support for the Real Time Clock (RTC) in the MediaTek
+	  MT6685 SPMI clock IC.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called rtc-mt6685.
 
 config RTC_DRV_MT7622
 	tristate "MediaTek SoC based RTC"

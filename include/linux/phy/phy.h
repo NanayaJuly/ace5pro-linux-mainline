@@ -46,6 +46,7 @@ enum phy_mode {
 	PHY_MODE_LVDS,
 	PHY_MODE_DP,
 	PHY_MODE_HDMI,
+	PHY_MODE_MIPI_CPHY,
 	PHY_MODE_TBT,
 };
 
@@ -60,8 +61,30 @@ enum phy_ufs_state {
 	PHY_UFS_HIBERN8_EXIT,
 };
 
+/*
+ * PCIe DRV: another processor holds the link in L1 substates while the host
+ * sleeps. On enter the PHY drops what the host votes for and keeps its
+ * configuration; on exit it takes them back.
+ */
+enum phy_pcie_state {
+	PHY_PCIE_DRV_ENTER,
+	PHY_PCIE_DRV_EXIT,
+};
+
 union phy_notify {
 	enum phy_ufs_state ufs_state;
+	enum phy_pcie_state pcie_state;
+};
+
+/**
+ * struct phy_configure_opts_mipi_cphy - MIPI C-PHY configuration set
+ *
+ * @symbol_rate:	Symbol rate per trio, in symbols per second.
+ * @trios:		Number of active trios, 1 to 3.
+ */
+struct phy_configure_opts_mipi_cphy {
+	u64 symbol_rate;
+	unsigned int trios;
 };
 
 /**
@@ -69,6 +92,8 @@ union phy_notify {
  *
  * @mipi_dphy:	Configuration set applicable for phys supporting
  *		the MIPI_DPHY phy mode.
+ * @mipi_cphy:	Configuration set applicable for phys supporting
+ *		the MIPI_CPHY phy mode.
  * @dp:		Configuration set applicable for phys supporting
  *		the DisplayPort protocol.
  * @lvds:	Configuration set applicable for phys supporting
@@ -78,6 +103,7 @@ union phy_notify {
  */
 union phy_configure_opts {
 	struct phy_configure_opts_mipi_dphy	mipi_dphy;
+	struct phy_configure_opts_mipi_cphy	mipi_cphy;
 	struct phy_configure_opts_dp		dp;
 	struct phy_configure_opts_lvds		lvds;
 	struct phy_configure_opts_hdmi		hdmi;

@@ -101,11 +101,15 @@ struct mipi_dsi_host_ops {
  * @dev: driver model device node for this DSI host
  * @ops: DSI host operations
  * @list: list management
+ * @boot_stream: the host took over the video stream the bootloader started
+ *	and never stopped it: a panel the bootloader left running shows that
+ *	stream and must not be reset or initialized
  */
 struct mipi_dsi_host {
 	struct device *dev;
 	const struct mipi_dsi_host_ops *ops;
 	struct list_head list;
+	bool boot_stream;
 };
 
 int mipi_dsi_host_register(struct mipi_dsi_host *host);
@@ -140,6 +144,8 @@ struct mipi_dsi_host *of_find_mipi_dsi_host_by_node(struct device_node *node);
 #define MIPI_DSI_HS_PKT_END_ALIGNED	BIT(12)
 /* pack all DSC slices for a line into a single packet */
 #define MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT	BIT(13)
+/* the DSC 1.1 decoder follows VESA Table E-5 (no SCR) for rate control */
+#define MIPI_DSI_MODE_DSC_TABLE_E5	BIT(14)
 
 enum mipi_dsi_pixel_format {
 	MIPI_DSI_FMT_RGB888,

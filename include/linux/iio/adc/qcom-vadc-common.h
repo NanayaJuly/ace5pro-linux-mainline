@@ -127,6 +127,8 @@ enum vadc_scale_fn_type {
 struct adc5_data {
 	const u32	full_scale_code_volt;
 	const u32	full_scale_code_cur;
+	const u32	full_scale_code_raw;
+	const u32	sid_mask;
 	const struct adc5_channels *adc_chans;
 	const struct iio_info *info;
 	unsigned int	*decimation;
@@ -154,6 +156,8 @@ u16 qcom_adc_tm5_temp_volt_scale(unsigned int prescale_ratio,
 				 u32 full_scale_code_volt, int temp);
 
 u16 qcom_adc_tm5_gen2_temp_res_scale(int temp);
+
+u16 qcom_adc_tm5_temp_res_scale(const struct adc5_data *data, int temp);
 
 int qcom_adc5_prescaling_from_dt(u32 num, u32 den);
 

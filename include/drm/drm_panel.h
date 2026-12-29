@@ -37,6 +37,7 @@ struct dentry;
 struct device_node;
 struct drm_bridge;
 struct drm_connector;
+struct drm_display_mode;
 struct drm_device;
 struct drm_panel_follower;
 struct drm_panel;
@@ -141,6 +142,29 @@ struct drm_panel_funcs {
 	 */
 	int (*get_timings)(struct drm_panel *panel, unsigned int num_timings,
 			   struct display_timing *timings);
+
+	/**
+	 * @set_refresh:
+	 *
+	 * Switch a running panel to @mode, one of its own modes that differs
+	 * from the running one only in its blanking and refresh rate. The host
+	 * calls it between two frames, without a modeset; the panel keeps its
+	 * picture and link. A video mode panel that just follows the link's
+	 * new porches implements it as a no-op. Optional.
+	 */
+	int (*set_refresh)(struct drm_panel *panel,
+			   const struct drm_display_mode *mode);
+
+	/**
+	 * @can_set_refresh:
+	 *
+	 * Whether @set_refresh takes the panel from @old to @new. Optional:
+	 * without it, a panel with @set_refresh switches between all of its
+	 * modes that the host can.
+	 */
+	bool (*can_set_refresh)(struct drm_panel *panel,
+				const struct drm_display_mode *old,
+				const struct drm_display_mode *new);
 
 	/**
 	 * @debugfs_init:
@@ -301,6 +325,29 @@ struct drm_panel {
 	 * If true then the panel has been enabled.
 	 */
 	bool enabled;
+
+	/**
+	 * @followers_suppressed:
+	 *
+	 * If true, panel followers are kept unprepared/disabled across
+	 * prepare/enable (for example during an ambient-display redraw)
+	 * until cleared or drm_panel_wake_followers() is called.
+	 */
+	bool followers_suppressed;
+
+	/**
+	 * @followers_prepared:
+	 *
+	 * If true then followers have been notified of panel preparation.
+	 */
+	bool followers_prepared;
+
+	/**
+	 * @followers_enabled:
+	 *
+	 * If true then followers have been notified of panel enable.
+	 */
+	bool followers_enabled;
 };
 
 void *__devm_drm_panel_alloc(struct device *dev, size_t size, size_t offset,
@@ -341,6 +388,7 @@ void drm_panel_unprepare(struct drm_panel *panel);
 
 void drm_panel_enable(struct drm_panel *panel);
 void drm_panel_disable(struct drm_panel *panel);
+void drm_panel_wake_followers(struct drm_panel *panel);
 
 int drm_panel_get_modes(struct drm_panel *panel, struct drm_connector *connector);
 
@@ -418,6 +466,11 @@ struct drm_bridge *devm_drm_panel_bridge_add_typed(struct device *dev,
 struct drm_bridge *drmm_panel_bridge_add(struct drm_device *drm,
 					 struct drm_panel *panel);
 struct drm_connector *drm_panel_bridge_connector(struct drm_bridge *bridge);
+bool drm_panel_bridge_can_set_refresh(struct drm_bridge *bridge,
+				      const struct drm_display_mode *old,
+				      const struct drm_display_mode *new);
+int drm_panel_bridge_set_refresh(struct drm_bridge *bridge,
+				 const struct drm_display_mode *mode);
 #else
 static inline bool drm_bridge_is_panel(const struct drm_bridge *bridge)
 {
@@ -428,6 +481,19 @@ static inline int drm_panel_bridge_set_orientation(struct drm_connector *connect
 						   struct drm_bridge *bridge)
 {
 	return -EINVAL;
+}
+
+static inline bool drm_panel_bridge_can_set_refresh(struct drm_bridge *bridge,
+						    const struct drm_display_mode *old,
+						    const struct drm_display_mode *new)
+{
+	return false;
+}
+
+static inline int drm_panel_bridge_set_refresh(struct drm_bridge *bridge,
+					       const struct drm_display_mode *mode)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 

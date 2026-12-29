@@ -107,6 +107,9 @@
 
 #define DMA_RX_BUF_SIZE		2048
 
+/* How long the vendor driver waits for the byte that follows a wakeup */
+#define WAKEUP_RX_HOLD_MS	2000
+
 static DEFINE_IDA(port_ida);
 
 struct qcom_geni_device_data {
@@ -139,6 +142,7 @@ struct qcom_geni_serial_port {
 	dma_addr_t tx_dma_addr;
 	dma_addr_t rx_dma_addr;
 	bool setup;
+	bool open;
 	unsigned long poll_timeout_us;
 	unsigned long clk_rate;
 	void *rx_buf;
@@ -149,6 +153,8 @@ struct qcom_geni_serial_port {
 	unsigned int tx_queued;
 	bool tx_dma_stale;
 	int wakeup_irq;
+	unsigned long wakeup_hold;
+	u32 suspend_rfr;
 	bool rx_tx_swap;
 	bool cts_rts_swap;
 	bool manual_flow;
@@ -1210,7 +1216,14 @@ static irqreturn_t qcom_geni_serial_isr(int isr, void *dev)
 	struct tty_port *tport = &uport->state->port;
 	struct qcom_geni_serial_port *port = to_dev_port(uport);
 
-	if (uport->suspended)
+	/*
+	 * As in the vendor driver, only for the console: uart_suspend_port()
+	 * marks the port suspended long before shutdown() disables the
+	 * interrupt. Anything received in between keeps the level interrupt
+	 * asserted, and if it is never cleared, the core disables it for good
+	 * ("nobody cared").
+	 */
+	if (uport->suspended && uart_console(uport))
 		return IRQ_NONE;
 
 	uart_port_lock(uport);
@@ -1311,6 +1324,7 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	/* Atomic console output queues tx_kick without taking the port lock. */
 	WRITE_ONCE(port->tx_kick_enabled, false);
 	irq_work_sync(&port->tx_kick);
+	port->open = false;
 	disable_irq(uport->irq);
 
 	uart_port_lock_irq(uport);
@@ -1419,6 +1433,7 @@ static int qcom_geni_serial_startup(struct uart_port *uport)
 	qcom_geni_serial_start_rx(uport);
 	uart_port_unlock_irq(uport);
 
+	port->open = true;
 	enable_irq(uport->irq);
 	WRITE_ONCE(port->tx_kick_enabled, true);
 
@@ -1494,6 +1509,7 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 	u32 rx_trans_cfg;
 	u32 rx_parity_cfg;
 	u32 stop_bit_len;
+	unsigned long flags;
 	int ret = 0;
 
 	/* baud rate */
@@ -1554,6 +1570,19 @@ static void qcom_geni_serial_set_termios(struct uart_port *uport,
 		tx_trans_cfg |= UART_CTS_MASK;
 		port->manual_flow = true;
 	}
+
+	/*
+	 * The engine holds TX off by itself while CTS is deasserted, and the
+	 * driver gets no CTS change interrupt. Without UPSTAT_AUTOCTS the
+	 * serial core samples CTS once here and, if it is deasserted at that
+	 * moment, stops TX until a CTS change that is never reported.
+	 */
+	uart_port_lock_irqsave(uport, &flags);
+	if (termios->c_cflag & CRTSCTS)
+		uport->status |= UPSTAT_AUTOCTS;
+	else
+		uport->status &= ~UPSTAT_AUTOCTS;
+	uart_port_unlock_irqrestore(uport, flags);
 
 	if (baud) {
 		uart_update_timeout(uport, termios->c_cflag, baud);
@@ -1994,6 +2023,9 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 			device_init_wakeup(&pdev->dev, false);
 			goto error;
 		}
+		pm_suspend_ignore_children(&pdev->dev, true);
+		pm_runtime_set_autosuspend_delay(&pdev->dev, 300);
+		pm_runtime_use_autosuspend(&pdev->dev);
 	}
 
 	devm_pm_runtime_enable(port->se.dev);
@@ -2048,12 +2080,60 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
 	}
 }
 
+/*
+ * Stops an open port for runtime suspend. The other side only sends the byte
+ * that raises the wakeup interrupt while RFR says ready, and stopping the
+ * receiver takes that away. As the vendor driver does, hold it off while the
+ * receiver stops, then tell it that it may send. The PM core has enabled the
+ * wakeup interrupt by now, so a byte sent from here on is not missed.
+ */
+static void qcom_geni_serial_sleep_rx(struct uart_port *uport)
+{
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+
+	disable_irq(uport->irq);
+	uart_port_lock_irq(uport);
+	port->suspend_rfr = readl(uport->membase + SE_UART_MANUAL_RFR);
+	writel(UART_MANUAL_RFR_EN | UART_RFR_NOT_READY,
+	       uport->membase + SE_UART_MANUAL_RFR);
+	qcom_geni_serial_stop_rx(uport);
+	writel(UART_MANUAL_RFR_EN | UART_RFR_READY,
+	       uport->membase + SE_UART_MANUAL_RFR);
+	/* The clocks go off next: make sure the pin has changed. */
+	readl(uport->membase + SE_UART_MANUAL_RFR);
+	uart_port_unlock_irq(uport);
+}
+
+/* Undoes qcom_geni_serial_sleep_rx(), with the clocks on. */
+static void qcom_geni_serial_wake_rx(struct uart_port *uport)
+{
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+
+	uart_port_lock_irq(uport);
+	/* Nothing may arrive before the receiver runs. */
+	writel(UART_MANUAL_RFR_EN | UART_RFR_NOT_READY,
+	       uport->membase + SE_UART_MANUAL_RFR);
+	qcom_geni_serial_start_rx(uport);
+	writel(port->suspend_rfr, uport->membase + SE_UART_MANUAL_RFR);
+	uart_port_unlock_irq(uport);
+	enable_irq(uport->irq);
+}
+
 static int __maybe_unused qcom_geni_serial_runtime_suspend(struct device *dev)
 {
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+	struct uart_port *uport = &port->uport;
+	int ret;
 
-	return port->dev_data->power_off ?
-	       port->dev_data->power_off(&port->se) : 0;
+	if (port->open)
+		qcom_geni_serial_sleep_rx(uport);
+
+	ret = port->dev_data->power_off ?
+	      port->dev_data->power_off(&port->se) : 0;
+	if (ret && port->open)
+		qcom_geni_serial_wake_rx(uport);
+
+	return ret;
 }
 
 static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
@@ -2068,8 +2148,35 @@ static int __maybe_unused qcom_geni_serial_runtime_resume(struct device *dev)
 			return ret;
 	}
 
-	if (port->se.has_opp && port->clk_rate)
-		return dev_pm_opp_set_rate(uport->dev, port->clk_rate);
+	if (port->se.has_opp && port->clk_rate) {
+		ret = dev_pm_opp_set_rate(uport->dev, port->clk_rate);
+		if (ret)
+			return ret;
+	}
+
+	if (port->open) {
+		qcom_geni_serial_wake_rx(uport);
+		port->wakeup_hold = jiffies + msecs_to_jiffies(WAKEUP_RX_HOLD_MS);
+	}
+
+	return 0;
+}
+
+/*
+ * Runs after a resume that nobody holds a reference for, which on an open port
+ * is the wakeup interrupt. The byte that raised it is lost: stay up until the
+ * other side has sent it again and the protocol driver takes its reference.
+ */
+static int __maybe_unused qcom_geni_serial_runtime_idle(struct device *dev)
+{
+	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
+	unsigned long now = jiffies;
+
+	if (port->open && port->wakeup_irq > 0 &&
+	    time_before(now, port->wakeup_hold)) {
+		pm_schedule_suspend(dev, jiffies_to_msecs(port->wakeup_hold - now));
+		return -EBUSY;
+	}
 
 	return 0;
 }
@@ -2079,6 +2186,7 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+	bool rpm_held = false;
 	int ret;
 
 	/*
@@ -2088,9 +2196,21 @@ static int qcom_geni_serial_suspend(struct device *dev)
 	if (uart_console(uport)) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
 		geni_icc_set_bw(&port->se);
+	} else {
+		/*
+		 * Wakeup-capable ports may already be runtime-suspended while
+		 * open (e.g. Bluetooth IBS sleep). Ensure clocks and ICC are
+		 * active before uart_suspend_port() touches GENI registers.
+		 */
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			return ret;
+		rpm_held = true;
 	}
 
 	ret = uart_suspend_port(private_data->drv, uport);
+	if (rpm_held)
+		pm_runtime_put_noidle(dev);
 	if (ret)
 		return ret;
 
@@ -2110,6 +2230,7 @@ static int qcom_geni_serial_resume(struct device *dev)
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
 	struct uart_port *uport = &port->uport;
 	struct qcom_geni_private_data *private_data = uport->private_data;
+	bool rpm_held = false;
 
 	if (console_suspend_enabled || !uart_console(uport)) {
 		ret = pm_runtime_force_resume(dev);
@@ -2121,9 +2242,24 @@ static int qcom_geni_serial_resume(struct device *dev)
 		ret = pm_runtime_resume(dev);
 		if (ret < 0)
 			return ret;
+	} else if (!uart_console(uport)) {
+		/*
+		 * pm_runtime_force_resume() leaves devices with usage_count<=1
+		 * and ignore_children runtime-suspended. Resume clocks before
+		 * uart_resume_port() accesses GENI registers, then release via
+		 * autosuspend so idle wakeup-capable ports suspend again.
+		 */
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret < 0)
+			return ret;
+		rpm_held = true;
 	}
 
 	ret = uart_resume_port(private_data->drv, uport);
+	if (rpm_held) {
+		pm_runtime_mark_last_busy(dev);
+		pm_runtime_put_autosuspend(dev);
+	}
 	if (uart_console(uport)) {
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ALWAYS);
 		geni_icc_set_bw(&port->se);
@@ -2167,7 +2303,8 @@ static const struct qcom_geni_device_data sa8255p_qcom_geni_uart_data = {
 
 static const struct dev_pm_ops qcom_geni_serial_pm_ops = {
 	SET_RUNTIME_PM_OPS(qcom_geni_serial_runtime_suspend,
-			   qcom_geni_serial_runtime_resume, NULL)
+			   qcom_geni_serial_runtime_resume,
+			   qcom_geni_serial_runtime_idle)
 	SYSTEM_SLEEP_PM_OPS(qcom_geni_serial_suspend, qcom_geni_serial_resume)
 };
 

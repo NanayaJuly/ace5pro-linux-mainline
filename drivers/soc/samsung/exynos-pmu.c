@@ -590,13 +590,19 @@ static int exynos_pmu_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, pmu_context);
 
-	ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE, exynos_pmu_devs,
-				   ARRAY_SIZE(exynos_pmu_devs), NULL, 0, NULL);
-	if (ret) {
-		if (pmu_context->pmu_data && pmu_context->pmu_data->pmu_cpuhp)
-			destroy_cpuhp_and_cpuidle();
+	/* Only a PMU that provides clocks has CLKOUT for exynos-clkout. */
+	if (of_property_present(dev->of_node, "#clock-cells")) {
+		ret = devm_mfd_add_devices(dev, PLATFORM_DEVID_NONE,
+					   exynos_pmu_devs,
+					   ARRAY_SIZE(exynos_pmu_devs), NULL, 0,
+					   NULL);
+		if (ret) {
+			if (pmu_context->pmu_data &&
+			    pmu_context->pmu_data->pmu_cpuhp)
+				destroy_cpuhp_and_cpuidle();
 
-		return ret;
+			return ret;
+		}
 	}
 
 	if (devm_of_platform_populate(dev))

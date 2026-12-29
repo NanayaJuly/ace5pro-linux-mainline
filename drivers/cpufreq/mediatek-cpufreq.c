@@ -15,6 +15,21 @@
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/mediatek/mtk-dvfs.h>
+
+static DEFINE_MUTEX(mtk_dvfs_vtrack_mutex);
+
+void mtk_dvfs_voltage_lock(void)
+{
+	mutex_lock(&mtk_dvfs_vtrack_mutex);
+}
+EXPORT_SYMBOL_GPL(mtk_dvfs_voltage_lock);
+
+void mtk_dvfs_voltage_unlock(void)
+{
+	mutex_unlock(&mtk_dvfs_vtrack_mutex);
+}
+EXPORT_SYMBOL_GPL(mtk_dvfs_voltage_unlock);
 
 struct mtk_cpufreq_platform_data {
 	int min_volt_shift;
@@ -164,11 +179,14 @@ static int mtk_cpufreq_set_voltage(struct mtk_cpu_dvfs_info *info, int vproc)
 	const struct mtk_cpufreq_platform_data *soc_data = info->soc_data;
 	int ret;
 
-	if (info->need_voltage_tracking)
+	if (info->need_voltage_tracking) {
+		mtk_dvfs_voltage_lock();
 		ret = mtk_cpufreq_voltage_tracking(info, vproc);
-	else
+		mtk_dvfs_voltage_unlock();
+	} else {
 		ret = regulator_set_voltage(info->proc_reg, vproc,
 					    soc_data->proc_max_volt);
+	}
 	if (!ret)
 		info->pre_vproc = vproc;
 
@@ -693,6 +711,15 @@ static const struct mtk_cpufreq_platform_data mt2701_platform_data = {
 	.ccifreq_supported = false,
 };
 
+static const struct mtk_cpufreq_platform_data mt6877_platform_data = {
+	.min_volt_shift = 100000,
+	.max_volt_shift = 200000,
+	.proc_max_volt = 1050000,
+	.sram_min_volt = 750000,
+	.sram_max_volt = 1150000,
+	.ccifreq_supported = true,
+};
+
 static const struct mtk_cpufreq_platform_data mt7622_platform_data = {
 	.min_volt_shift = 100000,
 	.max_volt_shift = 200000,
@@ -749,6 +776,7 @@ static const struct mtk_cpufreq_platform_data mt8516_platform_data = {
 static const struct of_device_id mtk_cpufreq_machines[] __initconst __maybe_unused = {
 	{ .compatible = "mediatek,mt2701", .data = &mt2701_platform_data },
 	{ .compatible = "mediatek,mt2712", .data = &mt2701_platform_data },
+	{ .compatible = "mediatek,mt6877", .data = &mt6877_platform_data },
 	{ .compatible = "mediatek,mt7622", .data = &mt7622_platform_data },
 	{ .compatible = "mediatek,mt7623", .data = &mt7623_platform_data },
 	{ .compatible = "mediatek,mt7988a", .data = &mt7988_platform_data },

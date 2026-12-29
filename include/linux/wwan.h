@@ -20,6 +20,10 @@
  * @WWAN_PORT_ADB: ADB protocol control
  * @WWAN_PORT_MIPC: MTK MIPC diagnostic interface
  * @WWAN_PORT_NMEA: embedded GNSS receiver with NMEA output
+ * @WWAN_PORT_SIT: Control protocol for Samsung Shannon modems
+ * @WWAN_PORT_RFS: Remote file system of Samsung Shannon modems
+ * @WWAN_PORT_SAHARA: Qualcomm modem boot image transfer
+ * @WWAN_PORT_SAHARA_EFS: Qualcomm flashless modem EFS synchronization
  *
  * @WWAN_PORT_MAX: Highest supported port types
  * @WWAN_PORT_UNKNOWN: Special value to indicate an unknown port type
@@ -36,6 +40,10 @@ enum wwan_port_type {
 	WWAN_PORT_ADB,
 	WWAN_PORT_MIPC,
 	WWAN_PORT_NMEA,
+	WWAN_PORT_SIT,
+	WWAN_PORT_RFS,
+	WWAN_PORT_SAHARA,
+	WWAN_PORT_SAHARA_EFS,
 
 	/* Add new port types above this line */
 
