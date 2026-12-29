@@ -1,0 +1,235 @@
+Devices
+=======
+
+This tree builds mainline Linux for phones and tablets that ship with an
+Android bootloader. Every device has its own build: its own kernel image,
+with its own device tree built in, and its own configuration. All devices
+share the source tree and most of the configuration.
+
+
+A device
+--------
+
+devices/<codename>/ describes one device, named by its codename:
+
+  device         what the build tools need, as shell variables:
+                   name    the product name
+                   vendor  the SoC vendor's configuration fragment
+                   soc     the SoC's configuration fragment
+                   boot    the boot chain, see "Booting" below
+  kernel.config  the device's own configuration fragment. It sets
+                 CONFIG_BUILTIN_DTB_NAME to the device tree of the device
+                 and enables the drivers of its own components.
+
+The device tree itself is in arch/arm64/boot/dts. Its /chosen/fdt-handoff
+node tells the kernel which bootloader tree it replaces and what to carry
+over from it (Documentation/devicetree/bindings/arm/fdt-handoff.yaml).
+
+
+Configuration
+-------------
+
+devices/config merges, in order:
+
+  arch/arm64/configs/defconfig            upstream arm64
+  arch/arm64/configs/mobile.config        every phone and tablet
+  arch/arm64/configs/<vendor>.config      for example qcom.config
+  arch/arm64/configs/<soc>.config         for example kaanapali.config
+  devices/<codename>/kernel.config        the device
+
+A later fragment overrides an earlier one. mobile.config turns every
+platform off and the vendor fragment turns its own back on, so a device
+gets everything that defconfig builds for its vendor. Fragments only hold
+what a device needs on top of that: an SoC fragment the SoC drivers that
+must be built in, a device fragment the drivers of the device's own
+components and what its boot userspace needs before the root filesystem.
+
+devices/config fails when Kconfig drops a value that a fragment asks for,
+so a fragment cannot silently stop working after a rebase.
+
+mobile.config builds no framebuffer console, so no phone shows its boot log
+on the screen; the log still goes to the log buffer, pstore and the
+journal. A device in bring-up that needs the log on its screen sets
+CONFIG_FRAMEBUFFER_CONSOLE=y in its own fragment. The log then shows on the
+bootloader's framebuffer and the display driver's until /init, where the
+boot animation of Phonewave's shared init_boot takes the screen. From there
+it is read over USB (SSH at 10.77.71.2, the serial shell on ttyGS0), from
+pstore after a crash, or through earlycon where the board has a UART. Once
+the device boots, the line goes, and the device boots without text like
+the others.
+
+  ARCH=arm64 LLVM=1 devices/config iceland ../build-iceland
+  make ARCH=arm64 LLVM=1 O=../build-iceland Image modules
+
+
+Build output
+------------
+
+Tools that build a device are expected to keep one layout, so that
+packaging does not depend on the device:
+
+  artifacts/Image               the kernel, with the device tree built in
+  artifacts/<codename>.dtb      the device tree, for inspection
+  artifacts/kernel.config       the configuration
+  artifacts/System.map
+  artifacts/Module.symvers
+  artifacts/modules.sha256      the SHA-256 of every module file
+  modules-root/lib/modules/<release>/
+  manifest.json                 device, release, source and SHA-256 of
+                                every artifact
+
+
+Booting
+-------
+
+The bootloader keeps booting its own images. The kernel replaces the
+bootloader's device tree with its built-in one (ARM64_FDT_HANDOFF), and
+devices/boot holds one tool per boot chain that writes the images:
+
+  android-gki   The GKI layout of Android 13 and later: a boot image with
+                only the kernel and an init_boot image with only the
+                ramdisk. It writes either from the device's own stock
+                image, keeping its header and AVB properties. A device
+                with no init_boot partition (launched with Android 12)
+                gets the ramdisk in boot, after the kernel (--ramdisk),
+                and --lz4 writes the kernel as legacy LZ4 for a
+                bootloader that wants it so. A device launched with
+                Android 12 and a version 3 boot image, which keeps its
+                ramdisks in vendor_boot, gets only the kernel in boot.
+
+
+  android-legacy  Android header version 0 or 1: a gzip kernel followed by
+                  the device's vendor DTBs, plus a ramdisk in the same boot
+                  partition. Keeps the template's header and unsigned AVB.
+                  Usage: TEMPLATE IMAGE RAMDISK OUTPUT [EVIDENCE].
+
+
+  android-v2    Android header version 2: the kernel, ramdisk and one DTB,
+                page aligned, for devices that keep the ramdisk in the boot
+                partition. Keeps the template's header, addresses, command
+                line, signer trailer and unsigned AVB. An LZ4-frame template
+                kernel is recompressed with the template's settings and its
+                arm64 text_offset adopts the template's; a raw arm64 Image
+                is used as it is. The template's DTB is kept unless --dtb
+                names a replacement. --tail writes a filesystem image after
+                the DTB, for the modules and firmware the kernel mounts from
+                the boot partition.
+                Usage: TEMPLATE IMAGE RAMDISK OUTPUT [--dtb DTB] [--tail FILE]
+                       [--append-cmdline WORDS] [--evidence DIR] [EVIDENCE].
+
+
+  mediatek-lk   MediaTek's LK bootloader with Android 13 and later: a
+                version 4 boot image with only the kernel, as legacy LZ4.
+                It writes from the device's own working image, keeping its
+                header and AVB properties, and signs the footer again with
+                the key that signed it. Usage: TEMPLATE IMAGE KEY OUTPUT
+                [EVIDENCE].
+
+
+Speculative store bypass
+------------------------
+
+By default (ssbd=kernel) arm64 keeps the Speculative Store Bypass
+mitigation on in the kernel and off in userspace, switching it on every
+entry from userspace and every return. A CPU with SSBS switches it in
+hardware for free. A CPU without SSBS that is not on the kernel's safe
+list (spectre_v4_safe_list in arch/arm64/kernel/proton-pack.c) asks the
+firmware to switch it with SMCCC_ARCH_WORKAROUND_2: two calls into the
+secure world on every syscall, page fault and interrupt. On such a device
+ssbd=force-on is faster: one firmware call at boot leaves it on.
+
+Check on a booted device, on any kernel of this tree:
+
+  cat /sys/devices/system/cpu/vulnerabilities/spec_store_bypass
+  dmesg | grep 'Speculative Store Bypassing Safe'
+
+  "Not affected"                       leave the default.
+  "Vulnerable"                         the firmware cannot switch it;
+                                       ssbd changes nothing. Leave the
+                                       default.
+  "Mitigation: ...", dmesg line found  SSBS switches it in hardware.
+                                       Leave the default.
+  "Mitigation: ...", no dmesg line     the firmware switches it on every
+                                       kernel entry. Add ssbd=force-on to
+                                       the device's command line.
+
+Read SSBS from the dmesg line, not /proc/cpuinfo: on CPUs with erratum
+3194386 ("SSBS not fully self-synchronizing") the kernel hides the ssbs
+flag from userspace although the kernel uses SSBS. Cores without SSBS
+include Cortex-A57, A72, A73, A75 and Kryo 2xx/3xx Gold; Cortex-A76 and
+later, and Oryon, have it.
+
+
+Checks
+------
+
+  devices/check DEVICE OBJDIR [BASE]
+        checks that DEVICE is registered completely: its device entry,
+        fragments, device tree, binding, handoff description and built-in
+        tree, and that its handoff description cannot match another
+        device's bootloader tree. With BASE, it also checks the code added
+        since BASE for board checks in drivers, textually included code and
+        module parameters.
+
+        With dt-schema installed, it also validates the device's DTB
+        against the bindings, as make CHECK_DTBS=y does: every node's
+        compatible must have a binding, and every property must be one
+        that binding allows. dtc and make dtbs check none of this.
+        Findings that devices/DEVICE/dt-schema.known lists are accepted,
+        since the SoC files a device includes may carry findings of their
+        own; any other finding fails the check, and a listed finding that
+        is gone is noted so it can be dropped. Fix a new finding by adding
+        or extending the binding (a dt-bindings commit before the one
+        that uses it) or by fixing the node, not by listing it. A pull
+        request that adds to dt-schema.known says why each entry cannot
+        be fixed now.
+
+        devices/check --record-dt-schema DEVICE OBJDIR writes the current
+        findings to dt-schema.known, for a device that has no such file
+        yet or after a newer dt-schema reports differently.
+
+        Without dt-validate on PATH the step is skipped and says so.
+        Install dt-schema, at least the version that
+        Documentation/devicetree/bindings/Makefile names in
+        DT_SCHEMA_MIN_VERSION, with pip, for example in a virtual
+        environment:
+
+          python3 -m venv ~/.local/share/dtschema
+          ~/.local/share/dtschema/bin/pip install dtschema
+          PATH=~/.local/share/dtschema/bin:$PATH devices/check ...
+
+        The first run processes the bindings into
+        OBJDIR/devices-check/processed-schema.json, which can take a minute;
+        later runs reuse it until a binding changes.
+
+  devices/handoff/test BUILTIN.dtb STOCK.dtb KERNEL-START KERNEL-END [OUTPUT.dtb]
+        runs the kernel's handoff on the host, with a device's built tree
+        and a tree its bootloader passed, and tells whether the kernel
+        would boot the built-in tree, the bootloader's or stop.
+
+
+Adding a device
+---------------
+
+A device is added in three steps, each closed by checks:
+
+1. Import what this tree is missing for it: its device tree, the drivers
+   of its components that this tree has no driver for, its handoff
+   description and its devices/ entry. Nothing else.
+2. Boot it as is.
+3. Fix only what step 2 shows broken, one fix at a time.
+
+The device's own kernel, whatever its version, is the reference for what
+the device needs and what works on it, never a base: fixes from it are
+not imported because they exist there, and vendor stacks are not imported
+at all. .claude/skills/add-device/SKILL.md describes the procedure and its
+checks in full, and record.md next to it is the record kept for each
+device.
+
+
+Installing a userspace
+---------------------
+
+arch-linux-arm.md describes installing generic AArch64 Arch Linux ARM on
+an existing partition, preserving the device boot chain, and setting up
+persistent USB SSH. Device-specific commands live in Phonewave.
