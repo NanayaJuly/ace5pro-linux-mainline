@@ -630,3 +630,18 @@ config FPC_QSEE
 	  the user-facing interface is libfprint/fprintd.
 
 endmenu
+
+config ST54SPI_GPIO
+	tristate "ST54SPI secure element power/reset GPIO control"
+	depends on OF && GPIOLIB
+	help
+	  Power/reset GPIO control as /dev/st54spi_gpio for ST54SPI secure
+	  elements (OnePlus Ace 5 Pro / hummer). The secure element protocol and
+	  NFC/eSE userspace stack run outside the kernel.
+
+config HUMMER_CAL
+	bool "OnePlus Ace 5 Pro built-in calibration"
+	depends on ARCH_QCOM
+	help
+	  Exposes the hummer calibration TOML files embedded through
+	  CONFIG_EXTRA_FIRMWARE under /sys/class/hummer_cal/braun.

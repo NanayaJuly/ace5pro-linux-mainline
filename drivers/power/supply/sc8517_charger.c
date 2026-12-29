@@ -13,6 +13,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mux/consumer.h>
 #include <linux/mutex.h>
 #include <linux/pm_wakeup.h>
 #include <linux/power_supply.h>
@@ -53,12 +54,19 @@
 #define SC8517_TIMEOUT_MS		3000
 #define SC8517_RETRY_MS		10000
 #define SC8517_PACK_MIN_UV	6700000
-#define SC8517_PACK_MAX_UV	9088000
+/* 2S pack; stock smart_chg max_voltage_table tops out at 4.58 V per cell. */
+#define SC8517_PACK_MAX_UV	9160000
 #define SC8517_INPUT_MAX_UV	9500000
-#define SC8517_POWER_MAX_UW	50000000
-/* Protocol current is in 100 mA units: stay below 50 W at the input ceiling. */
-#define SC8517_CURRENT_MAX	(SC8517_POWER_MAX_UW * 10 / SC8517_INPUT_MAX_UV)
-#define SC8517_CURRENT_TRIP_UA	6000000
+/*
+ * Protocol current is in 100 mA units. This is deliberately one step below
+ * the stock SVOOC table (which allows 8.0 A): cap at 6.0 A for headroom over
+ * the stock policy, with an 8 A software trip.
+ */
+#define SC8517_CURRENT_MAX	60
+#define SC8517_CURRENT_TRIP_UA	8000000
+/* Adapters qualified for the full stock SVOOC current curve. */
+#define SC8517_ADAPTER_ASTON		0x4b
+#define SC8517_ADAPTER_ONEPLUS_100W	0x69
 
 enum sc8517_exchange {
 	SC8517_COMMAND,
@@ -72,6 +80,7 @@ struct sc8517 {
 	struct regmap *regmap;
 	struct gpio_desc *switch_ctrl;
 	struct gpio_desc *vphy_switch;
+	struct mux_state *dpdm;
 	struct power_supply *gauge;
 	struct power_supply *input;
 	struct power_supply *psy;
@@ -151,6 +160,30 @@ static int sc8517_predata(struct sc8517 *sc, u16 value)
 	return regmap_bulk_write(sc->regmap, SC8517_PREDATA, data, sizeof(data));
 }
 
+/*
+ * Route the connector's D+/D- to the adapter PHY. Some boards do this with
+ * two GPIO switches; this one hands the pair to the WCD939x USBSS D+/D-
+ * mux, so the charger node names that mux with mux-states instead.
+ */
+static int sc8517_route_select(struct sc8517 *sc)
+{
+	if (sc->dpdm)
+		return mux_state_try_select(sc->dpdm);
+	gpiod_set_value_cansleep(sc->switch_ctrl, 1);
+	gpiod_set_value_cansleep(sc->vphy_switch, 1);
+	return 0;
+}
+
+static void sc8517_route_release(struct sc8517 *sc)
+{
+	if (sc->dpdm) {
+		mux_state_deselect(sc->dpdm);
+		return;
+	}
+	gpiod_set_value_cansleep(sc->switch_ctrl, 0);
+	gpiod_set_value_cansleep(sc->vphy_switch, 0);
+}
+
 /* Caller holds lock. Restore the buck input outside lock: GLINK can sleep. */
 static void sc8517_stop(struct sc8517 *sc)
 {
@@ -166,8 +199,7 @@ static void sc8517_stop(struct sc8517 *sc)
 	/* Leave the hardware watchdog armed if opening the MOS failed. */
 	if (!ret)
 		regmap_write(sc->regmap, SC8517_WATCHDOG, 0x06);
-	gpiod_set_value_cansleep(sc->switch_ctrl, 0);
-	gpiod_set_value_cansleep(sc->vphy_switch, 0);
+	sc8517_route_release(sc);
 	sc->running = false;
 	sc->enabled = false;
 	sc->retry_at = jiffies + msecs_to_jiffies(SC8517_RETRY_MS);
@@ -223,8 +255,13 @@ static int sc8517_start(struct sc8517 *sc)
 	ret = sc8517_predata(sc, 0);
 	if (ret)
 		return ret;
-	gpiod_set_value_cansleep(sc->switch_ctrl, 1);
-	gpiod_set_value_cansleep(sc->vphy_switch, 1);
+	ret = sc8517_route_select(sc);
+	if (ret) {
+		sc8517_route_release(sc);
+		sc->running = false;
+		pm_relax(sc->dev);
+		return ret;
+	}
 	msleep(50);
 	ret = regmap_multi_reg_write(sc->regmap, handshake, ARRAY_SIZE(handshake));
 	if (!ret)
@@ -317,8 +354,9 @@ static int sc8517_reply(struct sc8517 *sc, u8 rx)
 		reply = 0x10;
 		if (!--sc->remaining) {
 			sc->adapter_model &= 0x7f;
-			/* Higher current is qualified only for Aston's tested adapter. */
-			if (sc->adapter_model != 0x4b) {
+			/* Higher current is qualified for the tested adapters. */
+			if (sc->adapter_model != SC8517_ADAPTER_ASTON &&
+			    sc->adapter_model != SC8517_ADAPTER_ONEPLUS_100W) {
 				sc->current_limit = min_t(u8, sc->current_limit, 30);
 				sc->current_change = true;
 			}
@@ -484,21 +522,76 @@ static bool sc8517_battery_safe(int voltage, int current_ua, int temp, int soc,
 	return health == POWER_SUPPLY_HEALTH_GOOD &&
 		voltage >= SC8517_PACK_MIN_UV && voltage < SC8517_PACK_MAX_UV &&
 		input_uv > 0 && input_uv < SC8517_INPUT_MAX_UV &&
-		temp >= 120 && temp < 430 && soc < 90 &&
+		temp >= 120 && temp < 430 && soc < 95 &&
 		current_ua > -SC8517_CURRENT_TRIP_UA && current_ua < SC8517_CURRENT_TRIP_UA;
 }
 
-static u8 sc8517_current_limit(int voltage, int temp, int soc, u8 previous)
-{
-	u8 limit = SC8517_CURRENT_MAX;
+/*
+ * Derived from stock charging_thermal_config_default.txt, SCREENOFF /
+ * SVOOC_THERMAL_CONTROL (stock 80/70/60/45/40/20), kept one conservative
+ * step lower: temperature (0.1 C), current (100 mA), hysteresis (0.1 C).
+ */
+static const struct {
+	int temp_c;
+	u8 current_100ma;
+	int hysteresis_c;
+} svooc_thermal[] = {
+	{ 330, 60, 10 },
+	{ 340, 50, 10 },
+	{ 360, 45, 10 },
+	{ 375, 35, 10 },
+	{ 390, 30, 10 },
+	{ 420, 20, 10 },
+};
 
-	/* Conservative subset of the vendor 2S curve, in 100 mA units. */
-	if (temp >= 350)
-		limit = 30;
-	if (temp < 200 || temp >= 400 || soc >= 75 || voltage >= 8648000)
-		limit = 20;
-	if (soc >= 85 || voltage >= 9000000)
-		limit = 12;
+static u8 sc8517_thermal_current(int temp)
+{
+	u8 limit = svooc_thermal[0].current_100ma;
+	size_t i;
+
+	for (i = 1; i < ARRAY_SIZE(svooc_thermal); i++) {
+		if (temp >= svooc_thermal[i].temp_c)
+			limit = svooc_thermal[i].current_100ma;
+	}
+	return min_t(u8, limit, SC8517_CURRENT_MAX);
+}
+
+static u8 sc8517_current_limit(int voltage, int temp, int soc, u8 adapter,
+			       u8 previous)
+{
+	u8 limit = sc8517_thermal_current(temp);
+
+	/*
+	 * The stock SVOOC_THERMAL_CONTROL table only derates on the warm side.
+	 * Keep fast charging away from cold cells: 6 A only from 25 C, 4 A
+	 * from 20 C and 3 A from 15 C (below 12 C battery_safe stops).
+	 */
+	if (temp < 150)
+		limit = min_t(u8, limit, 20);
+	else if (temp < 200)
+		limit = min_t(u8, limit, 30);
+	else if (temp < 250)
+		limit = min_t(u8, limit, 40);
+
+	/*
+	 * Higher current is only qualified for adapters tested here; other
+	 * adapters keep the earlier 3 A ceiling.
+	 */
+	if (adapter && adapter != SC8517_ADAPTER_ASTON &&
+	    adapter != SC8517_ADAPTER_ONEPLUS_100W)
+		limit = min_t(u8, limit, 30);
+
+	/*
+	 * Taper before the pack ceiling; the voltage points mirror the stock
+	 * smart_chg max_voltage_table (4.45/4.50/4.55 V per cell for 2S),
+	 * with the stock 0.8/0.9 SOC breakpoints, one step conservative.
+	 */
+	if (soc >= 80 || voltage >= 8900000)
+		limit = min_t(u8, limit, 40);
+	if (soc >= 90 || voltage >= 9000000)
+		limit = min_t(u8, limit, 30);
+	if (soc >= 93 || voltage >= 9100000)
+		limit = min_t(u8, limit, 15);
 	/* Keep the taper when the lower current removes the battery's IR rise. */
 	if (previous)
 		limit = min_t(u8, limit, previous);
@@ -549,7 +642,8 @@ static void sc8517_monitor(struct work_struct *work)
 	ret |= sc8517_read_supply(sc->gauge, POWER_SUPPLY_PROP_HEALTH, &health);
 	safe = !ret && sc8517_battery_safe(voltage, current_ua, temp, soc, health, input_uv);
 	mutex_lock(&sc->lock);
-	limit = sc8517_current_limit(voltage, temp, soc, sc->running ? sc->current_limit : 0);
+	limit = sc8517_current_limit(voltage, temp, soc, sc->adapter_model,
+				     sc->running ? sc->current_limit : 0);
 	sc->voltage_uv = voltage;
 	if (safe)
 		sc->last_sample = sampled;
@@ -724,12 +818,17 @@ static int sc8517_probe(struct i2c_client *client)
 	ret = devm_add_action_or_reset(dev, sc8517_put_input, sc->input);
 	if (ret)
 		return ret;
-	sc->switch_ctrl = devm_gpiod_get(dev, "switch-ctrl", GPIOD_OUT_LOW);
-	if (IS_ERR(sc->switch_ctrl))
-		return dev_err_probe(dev, PTR_ERR(sc->switch_ctrl), "Cannot get path switch\n");
-	sc->vphy_switch = devm_gpiod_get(dev, "vphy-switch", GPIOD_OUT_LOW);
-	if (IS_ERR(sc->vphy_switch))
-		return dev_err_probe(dev, PTR_ERR(sc->vphy_switch), "Cannot get PHY switch\n");
+	sc->dpdm = devm_mux_state_get_optional(dev, NULL);
+	if (IS_ERR(sc->dpdm))
+		return dev_err_probe(dev, PTR_ERR(sc->dpdm), "Cannot get the D+/D- mux\n");
+	if (!sc->dpdm) {
+		sc->switch_ctrl = devm_gpiod_get(dev, "switch-ctrl", GPIOD_OUT_LOW);
+		if (IS_ERR(sc->switch_ctrl))
+			return dev_err_probe(dev, PTR_ERR(sc->switch_ctrl), "Cannot get path switch\n");
+		sc->vphy_switch = devm_gpiod_get(dev, "vphy-switch", GPIOD_OUT_LOW);
+		if (IS_ERR(sc->vphy_switch))
+			return dev_err_probe(dev, PTR_ERR(sc->vphy_switch), "Cannot get PHY switch\n");
+	}
 	sc->regmap = devm_regmap_init_i2c(client, &regmap_config);
 	if (IS_ERR(sc->regmap))
 		return PTR_ERR(sc->regmap);

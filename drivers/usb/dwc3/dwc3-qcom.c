@@ -92,6 +92,7 @@ struct dwc3_qcom {
 	enum usb_role		current_role;
 	bool			role_pm_enabled;
 	bool			device_pm_held;
+	bool			oplus_otg_boost;
 	bool			power_lost_in_suspend;
 };
 
@@ -104,6 +105,23 @@ static const struct dwc3_qcom_priv_data sa8255p_dwc3_qcom_priv_data = {
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+
+extern int oplus_wired_usb_role_changed(bool host);
+
+static int dwc3_qcom_set_otg_boost(enum usb_role role)
+{
+	int (*set_otg)(bool);
+	int ret;
+
+	set_otg = symbol_get(oplus_wired_usb_role_changed);
+	if (!set_otg)
+		return -EPROBE_DEFER;
+
+	ret = set_otg(role == USB_ROLE_HOST);
+	symbol_put(oplus_wired_usb_role_changed);
+
+	return ret;
+}
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
 {
@@ -620,6 +638,18 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 	int ret;
 
 	guard(mutex)(&qcom->role_lock);
+
+	if (next_role == USB_ROLE_HOST && !qcom->oplus_otg_boost) {
+		int boost_ret = dwc3_qcom_set_otg_boost(next_role);
+
+		if (!boost_ret)
+			qcom->oplus_otg_boost = true;
+	} else if (next_role != USB_ROLE_HOST && qcom->oplus_otg_boost) {
+		int boost_ret = dwc3_qcom_set_otg_boost(next_role);
+
+		if (!boost_ret)
+			qcom->oplus_otg_boost = false;
+	}
 
 	if (qcom->current_role == next_role)
 		return;
