@@ -31,8 +31,8 @@
 #define NXP_NCI_RF_PLL_UNLOCKED_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x21)
 #define NXP_NCI_RF_TXLDO_ERROR_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x23)
 
-#define NXP_NCI_NFCEE_ESE_ID	0x01
-#define NXP_NCI_NFCEE_UICC_ID	0x02
+#define NXP_NCI_NFCEE_ESE_ID	0xc0
+#define NXP_NCI_NFCEE_UICC_IDS	{ 0x02, 0x80, 0x81 }
 
 static int nxp_nci_open(struct nci_dev *ndev)
 {
@@ -240,9 +240,11 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
 				      struct sk_buff *skb)
 {
+	static const u8 uicc_ids[] = NXP_NCI_NFCEE_UICC_IDS;
 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
 	u8 nfcee_id, status, num_protocols, i;
 	bool apdu = false;
+	int se_type = -1;
 
 	if (skb->len < 3)
 		return 0;
@@ -259,19 +261,44 @@ static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
 			apdu = true;
 	}
 
-	pr_debug("NFCEE id %u status 0x%x protocols %u apdu %d\n",
+	pr_debug("NFCEE id 0x%x status 0x%x protocols %u apdu %d\n",
 		 nfcee_id, status, num_protocols, apdu);
 
 	/* 0: disabled, 1: enabled; 2 and above: not present/failed. */
-	if (status > 1 || !apdu)
+	if (status > 1)
 		return 0;
 
+	/*
+	 * The SN220 reports its eSE as NFCEE 0xc0 and the UICC slots as
+	 * 0x02/0x80/0x81 without listing APDU in supported_protocols.
+	 * Other NXP firmware lists APDU explicitly.
+	 */
 	if (nfcee_id == NXP_NCI_NFCEE_ESE_ID) {
-		nfc_add_se(ndev->nfc_dev, nfcee_id, NFC_SE_EMBEDDED);
-		info->se_present = 1;
-	} else if (nfcee_id == NXP_NCI_NFCEE_UICC_ID) {
-		nfc_add_se(ndev->nfc_dev, nfcee_id, NFC_SE_UICC);
+		se_type = NFC_SE_EMBEDDED;
+	} else if (apdu) {
+		for (i = 0; i < ARRAY_SIZE(uicc_ids); i++) {
+			if (nfcee_id == uicc_ids[i]) {
+				se_type = NFC_SE_UICC;
+				break;
+			}
+		}
+		if (se_type < 0)
+			se_type = NFC_SE_EMBEDDED;
+	} else {
+		for (i = 0; i < ARRAY_SIZE(uicc_ids); i++) {
+			if (nfcee_id == uicc_ids[i]) {
+				se_type = NFC_SE_UICC;
+				break;
+			}
+		}
 	}
+
+	if (se_type < 0)
+		return 0;
+
+	nfc_add_se(ndev->nfc_dev, nfcee_id, se_type);
+	if (se_type == NFC_SE_EMBEDDED)
+		info->se_present = 1;
 
 	return 0;
 }
