@@ -11,6 +11,7 @@
  */
 
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/nfc.h>
 #include <linux/unaligned.h>
@@ -195,6 +196,35 @@ exit_work:
 	mutex_unlock(&info->info_lock);
 }
 
+static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
+{
+	/* NCI CORE_RESET_CMD, reset type 0x80: enter firmware download mode. */
+	static const u8 reset[] = { 0x20, 0x00, 0x01, 0x80 };
+	struct sk_buff *skb;
+	int r;
+
+	if (info->mode == NXP_NCI_MODE_COLD) {
+		r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_NCI);
+		if (r < 0)
+			return r;
+		info->mode = NXP_NCI_MODE_NCI;
+		msleep(20);
+	}
+
+	skb = alloc_skb(sizeof(reset), GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, reset, sizeof(reset));
+
+	r = info->phy_ops->write(info->phy_id, skb);
+	kfree_skb(skb);
+	if (r < 0)
+		return r;
+
+	msleep(50);
+	return 0;
+}
+
 int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name)
 {
 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
@@ -219,6 +249,12 @@ int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name)
 			     ndev->nfc_dev->dev.parent);
 	if (r < 0)
 		goto fw_download_exit;
+
+	r = nxp_nci_fw_enter_dl(info);
+	if (r < 0) {
+		release_firmware(fw_info->fw);
+		goto fw_download_exit;
+	}
 
 	r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_FW);
 	if (r < 0) {
