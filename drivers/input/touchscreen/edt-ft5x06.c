@@ -14,8 +14,11 @@
  *    http://www.glyn.com/Products/Displays
  */
 
+#include <drm/drm_panel.h>
+
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
@@ -80,6 +83,23 @@
 #define M06_REG_CMD(factory) ((factory) ? 0xf3 : 0xfc)
 #define M06_REG_ADDR(factory, addr) ((factory) ? (addr) & 0x7f : (addr) & 0x3f)
 
+#define FT3518_REG_POINTS_LB		0x3e
+#define FT3518_REG_FOD_EN		0xcf
+#define FT3518_REG_GESTURE_EN		0xd0
+#define FT3518_REG_GESTURE_CONFIG1	0xd1
+#define FT3518_REG_GESTURE_CONFIG2	0xd2
+#define FT3518_REG_GESTURE_OUTPUT	0xd3
+#define FT3518_REG_GESTURE_CONFIG4	0xd6
+#define FT3518_REG_FOD_INFO		0xe1
+#define FT3518_FOD_EN			BIT(1)
+#define FT3518_GESTURE_DOUBLETAP_EN	BIT(4)
+#define FT3518_GESTURE_DOUBLE_TAP	0x24
+#define FT3518_GESTURE_FOD		0x26
+#define FT3518_GESTURE_DATA_LEN		26
+#define FT3518_FOD_INFO_LEN		9
+#define FT3518_MAX_ID			0x0a
+#define FT3518_RELEASE_TIMEOUT_MS	200
+
 enum edt_pmode {
 	EDT_PMODE_NOT_SUPPORTED,
 	EDT_PMODE_HIBERNATE,
@@ -108,6 +128,8 @@ struct edt_reg_addr {
 struct edt_ft5x06_ts_data {
 	struct i2c_client *client;
 	struct input_dev *input;
+	struct input_dev *gesture_input;
+	struct drm_panel_follower panel_follower;
 	struct touchscreen_properties prop;
 	u16 num_x;
 	u16 num_y;
@@ -126,6 +148,9 @@ struct edt_ft5x06_ts_data {
 
 	struct mutex mutex;
 	bool factory_mode;
+	bool gesture;
+	bool fod_contact;
+	bool irq_wake;
 	enum edt_pmode suspend_mode;
 	int threshold;
 	int gain;
@@ -134,6 +159,7 @@ struct edt_ft5x06_ts_data {
 	int offset_y;
 	int report_rate;
 	int max_support_points;
+	bool drop_unused;
 	int point_len;
 	u8 tdata_cmd;
 	int tdata_len;
@@ -146,10 +172,16 @@ struct edt_ft5x06_ts_data {
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
+
+	/* FT3518: serialises reports with the release timeout */
+	struct mutex report_lock;
+	struct delayed_work release_work;
 };
 
 struct edt_i2c_chip_data {
 	int  max_support_points;
+	bool drop_unused;
+	bool has_gesture;
 };
 
 static const struct regmap_config edt_ft5x06_i2c_regmap_config = {
@@ -295,24 +327,223 @@ static const struct regmap_config edt_M06_i2c_regmap_config = {
 	.write = edt_M06_i2c_write,
 };
 
+static int edt_ft5x06_ts_read_ft3518(struct edt_ft5x06_ts_data *tsdata,
+				     u8 *rdbuf)
+{
+	unsigned int dummy;
+	int error;
+
+	memset(rdbuf, 0xff, tsdata->tdata_len);
+	rdbuf[0] = 0;
+
+	/*
+	 * FT3518 locks its report buffer on the first read and only advances
+	 * to the next frame once register 0x3e is read in a second transfer.
+	 */
+	error = regmap_bulk_read(tsdata->regmap, 0x01, &rdbuf[1], 15);
+	if (error)
+		return error;
+
+	if (rdbuf[1] == 0xff && rdbuf[2] == 0x00 && rdbuf[3] == 0xff)
+		return 0;
+
+	if (rdbuf[15] == 0xff)
+		return regmap_read(tsdata->regmap, 0x3e, &dummy);
+
+	return regmap_bulk_read(tsdata->regmap, 0x10, &rdbuf[16],
+				tsdata->tdata_len - 16);
+}
+
+/*
+ * As FocalTech's driver does for these chips: parse the points up to the
+ * first invalid ID, and drop a frame that contradicts its own point count
+ * (contacts down while the count is zero, or a count with no valid point).
+ * Returns the number of points to parse, or -EINVAL for a frame to drop.
+ */
+static int edt_ft3518_check_frame(struct edt_ft5x06_ts_data *tsdata,
+				  u8 *rdbuf, unsigned int points)
+{
+	int n;
+
+	for (n = 0; n < tsdata->max_support_points; n++) {
+		u8 *buf = &rdbuf[n * tsdata->point_len + tsdata->tdata_offset];
+
+		if ((buf[2] >> 4) >= FT3518_MAX_ID)
+			break;
+		if (!points && (buf[0] >> 6) != TOUCH_EVENT_UP)
+			return -EINVAL;
+	}
+
+	if (!n && points)
+		return -EINVAL;
+
+	return n;
+}
+
+static void edt_ft3518_release_all(struct edt_ft5x06_ts_data *tsdata)
+{
+	int i;
+
+	for (i = 0; i < tsdata->max_support_points; i++) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_inactive(tsdata->input);
+	}
+	input_mt_report_pointer_emulation(tsdata->input, true);
+	input_sync(tsdata->input);
+}
+
+/*
+ * No interrupt for FT3518_RELEASE_TIMEOUT_MS: the controller does not always
+ * send the final UP of a lift, so release every contact, as FocalTech's
+ * driver does. Also read the pending report and drop it: a missed edge
+ * leaves the edge-triggered INT line low until the report is read, and
+ * touch would stay dead until reboot.
+ */
+static void edt_ft3518_release_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(to_delayed_work(work), struct edt_ft5x06_ts_data,
+			     release_work);
+	u8 rdbuf[63];
+
+	mutex_lock(&tsdata->report_lock);
+	edt_ft5x06_ts_read_ft3518(tsdata, rdbuf);
+	edt_ft3518_release_all(tsdata);
+	mutex_unlock(&tsdata->report_lock);
+}
+
+static void edt_ft5x06_ts_fod_event(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	u8 fod[FT3518_FOD_INFO_LEN];
+	u16 x, y;
+	int error;
+
+	error = regmap_bulk_read(tsdata->regmap, FT3518_REG_FOD_INFO,
+				 fod, sizeof(fod));
+	if (error) {
+		dev_err_ratelimited(dev, "Unable to read FOD info: %d\n", error);
+		return;
+	}
+
+	if (fod[1] != FT3518_GESTURE_FOD)
+		return;
+
+	if (fod[8] == 0) {
+		x = get_unaligned_be16(&fod[4]);
+		y = get_unaligned_be16(&fod[6]);
+		/*
+		 * FT3518 high-resolution firmware reports 0xE1 FOD coordinates
+		 * in 4x panel-coords (e.g. 4320x9600 on 1080x2400), whereas
+		 * ordinary touch reports place integer pixels in bytes 0..3.
+		 */
+		if (x > tsdata->prop.max_x || y > tsdata->prop.max_y) {
+			x >>= 2;
+			y >>= 2;
+		}
+		if (x > tsdata->prop.max_x || y > tsdata->prop.max_y)
+			return;
+
+		if (!tsdata->fod_contact)
+			pm_wakeup_event(dev, 1000);
+
+		input_mt_slot(tsdata->input, 0);
+		input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER, true);
+		touchscreen_report_pos(tsdata->input, &tsdata->prop,
+				       x, y, true);
+		input_mt_report_pointer_emulation(tsdata->input, true);
+		input_sync(tsdata->input);
+		tsdata->fod_contact = true;
+	} else if (fod[8] == 1 && tsdata->fod_contact) {
+		input_mt_slot(tsdata->input, 0);
+		input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER,
+					   false);
+		input_mt_report_pointer_emulation(tsdata->input, true);
+		input_sync(tsdata->input);
+		tsdata->fod_contact = false;
+	}
+}
+
+static void edt_ft5x06_ts_gesture_isr(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	u8 buf[FT3518_GESTURE_DATA_LEN];
+	unsigned int val, dummy;
+	int error;
+
+	error = regmap_read(tsdata->regmap, FT3518_REG_GESTURE_EN, &val);
+	if (error || val != 0x01)
+		return;
+
+	regmap_read(tsdata->regmap, FT3518_REG_POINTS_LB, &dummy);
+
+	error = regmap_bulk_read(tsdata->regmap, FT3518_REG_GESTURE_OUTPUT,
+				 buf, sizeof(buf));
+	if (error) {
+		dev_err_ratelimited(dev, "Unable to read gesture data: %d\n",
+				    error);
+		return;
+	}
+
+	if (buf[0] == FT3518_GESTURE_DOUBLE_TAP) {
+		pm_wakeup_event(dev, 500);
+		input_report_key(tsdata->gesture_input, KEY_WAKEUP, 1);
+		input_sync(tsdata->gesture_input);
+		input_report_key(tsdata->gesture_input, KEY_WAKEUP, 0);
+		input_sync(tsdata->gesture_input);
+	} else if (buf[0] == FT3518_GESTURE_FOD) {
+		edt_ft5x06_ts_fod_event(tsdata);
+	}
+}
+
 static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 {
 	struct edt_ft5x06_ts_data *tsdata = dev_id;
 	struct device *dev = &tsdata->client->dev;
 	u8 rdbuf[63];
 	int i, type, x, y, id;
+	int points = tsdata->max_support_points;
 	int error;
 
-	memset(rdbuf, 0, sizeof(rdbuf));
-	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
-				 tsdata->tdata_len);
-	if (error) {
-		dev_err_ratelimited(dev, "Unable to fetch data, error: %d\n",
-				    error);
+	if (tsdata->gesture) {
+		edt_ft5x06_ts_gesture_isr(tsdata);
 		goto out;
 	}
 
-	for (i = 0; i < tsdata->max_support_points; i++) {
+	if (tsdata->drop_unused) {
+		mod_delayed_work(system_dfl_wq, &tsdata->release_work,
+				 msecs_to_jiffies(FT3518_RELEASE_TIMEOUT_MS));
+		mutex_lock(&tsdata->report_lock);
+		error = edt_ft5x06_ts_read_ft3518(tsdata, rdbuf);
+	} else {
+		memset(rdbuf, 0, sizeof(rdbuf));
+		error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd,
+					 rdbuf, tsdata->tdata_len);
+	}
+	if (error) {
+		dev_err_ratelimited(dev, "Unable to fetch data, error: %d\n",
+				    error);
+		goto unlock;
+	}
+
+	if (tsdata->drop_unused) {
+		u8 count = rdbuf[2] & 0x0f;
+
+		if (count > tsdata->max_support_points)
+			goto unlock;
+		points = edt_ft3518_check_frame(tsdata, rdbuf, count);
+		if (points < 0)
+			goto unlock;
+		tsdata->fod_contact = false;
+		if (!count) {
+			input_mt_drop_unused(tsdata->input);
+			input_mt_report_pointer_emulation(tsdata->input, true);
+			input_sync(tsdata->input);
+			goto unlock;
+		}
+	}
+
+	for (i = 0; i < points; i++) {
 		u8 *buf = &rdbuf[i * tsdata->point_len + tsdata->tdata_offset];
 
 		type = buf[0] >> 6;
@@ -341,9 +572,14 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 					       x, y, true);
 	}
 
+	if (tsdata->drop_unused)
+		input_mt_drop_unused(tsdata->input);
 	input_mt_report_pointer_emulation(tsdata->input, true);
 	input_sync(tsdata->input);
 
+unlock:
+	if (tsdata->drop_unused)
+		mutex_unlock(&tsdata->report_lock);
 out:
 	return IRQ_HANDLED;
 }
@@ -1105,6 +1341,98 @@ static void edt_ft5x06_exit_regmap(void *arg)
 		regmap_exit(data->regmap);
 }
 
+static int edt_ft5x06_panel_disabling(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+	unsigned int val = 0, fod_val;
+	int i;
+
+	disable_irq(tsdata->client->irq);
+	cancel_delayed_work_sync(&tsdata->release_work);
+
+	/* Release any finger still down as the display turns off. */
+	tsdata->fod_contact = false;
+	for (i = 0; i < tsdata->max_support_points; i++) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_report_pointer_emulation(tsdata->input, true);
+	input_sync(tsdata->input);
+
+	for (i = 0; i < 5; i++) {
+		regmap_write(tsdata->regmap, FT3518_REG_GESTURE_CONFIG1,
+			     FT3518_GESTURE_DOUBLETAP_EN);
+		regmap_write(tsdata->regmap, FT3518_REG_GESTURE_CONFIG2, 0x00);
+		regmap_write(tsdata->regmap, FT3518_REG_GESTURE_CONFIG4, 0x00);
+		regmap_write(tsdata->regmap, FT3518_REG_GESTURE_EN, 0x01);
+		usleep_range(1000, 1500);
+		if (!regmap_read(tsdata->regmap, FT3518_REG_GESTURE_EN, &val) &&
+		    val == 0x01)
+			break;
+	}
+
+	tsdata->gesture = (val == 0x01);
+	if (tsdata->gesture) {
+		if (!regmap_read(tsdata->regmap, FT3518_REG_FOD_EN, &fod_val))
+			regmap_write(tsdata->regmap, FT3518_REG_FOD_EN,
+				     fod_val | FT3518_FOD_EN);
+	} else {
+		dev_warn(&tsdata->client->dev, "failed to enter gesture mode\n");
+	}
+
+	enable_irq(tsdata->client->irq);
+	return 0;
+}
+
+static int edt_ft5x06_panel_enabled(struct drm_panel_follower *follower)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(follower, struct edt_ft5x06_ts_data, panel_follower);
+	unsigned int fod_val;
+
+	disable_irq(tsdata->client->irq);
+	if (tsdata->gesture) {
+		if (!regmap_read(tsdata->regmap, FT3518_REG_FOD_EN, &fod_val))
+			regmap_write(tsdata->regmap, FT3518_REG_FOD_EN,
+				     fod_val & ~FT3518_FOD_EN);
+		regmap_write(tsdata->regmap, FT3518_REG_GESTURE_EN, 0x00);
+		tsdata->gesture = false;
+	}
+	enable_irq(tsdata->client->irq);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
+	.panel_disabling = edt_ft5x06_panel_disabling,
+	.panel_enabled = edt_ft5x06_panel_enabled,
+};
+
+static int edt_ft5x06_gesture_init(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int error;
+
+	tsdata->gesture_input = devm_input_allocate_device(dev);
+	if (!tsdata->gesture_input)
+		return -ENOMEM;
+
+	tsdata->gesture_input->name = "FocalTech FT3518 Gesture";
+	tsdata->gesture_input->phys = "input/gesture";
+	tsdata->gesture_input->id.bustype = BUS_I2C;
+	tsdata->gesture_input->dev.parent = dev;
+	input_set_capability(tsdata->gesture_input, EV_KEY, KEY_WAKEUP);
+
+	error = input_register_device(tsdata->gesture_input);
+	if (error)
+		return error;
+
+	device_init_wakeup(dev, true);
+
+	tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
+	return devm_drm_panel_add_follower(dev, &tsdata->panel_follower);
+}
+
 static void edt_ft5x06_disable_regulators(void *arg)
 {
 	struct edt_ft5x06_ts_data *data = arg;
@@ -1157,6 +1485,15 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	}
 
 	tsdata->max_support_points = chip_data->max_support_points;
+	tsdata->drop_unused = chip_data->drop_unused;
+	if (tsdata->drop_unused) {
+		mutex_init(&tsdata->report_lock);
+		error = devm_delayed_work_autocancel(&client->dev,
+						     &tsdata->release_work,
+						     edt_ft3518_release_work);
+		if (error)
+			return error;
+	}
 
 	tsdata->vcc = devm_regulator_get(&client->dev, "vcc");
 	if (IS_ERR(tsdata->vcc))
@@ -1324,6 +1661,12 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	if (chip_data->has_gesture && drm_is_panel_follower(&client->dev)) {
+		error = edt_ft5x06_gesture_init(tsdata);
+		if (error)
+			return error;
+	}
+
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
 	dev_dbg(&client->dev,
@@ -1348,6 +1691,19 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
+
+	if (tsdata->gesture) {
+		tsdata->irq_wake = device_may_wakeup(dev) &&
+				   !enable_irq_wake(client->irq);
+		return 0;
+	}
+
+	if (tsdata->drop_unused) {
+		cancel_delayed_work_sync(&tsdata->release_work);
+		mutex_lock(&tsdata->report_lock);
+		edt_ft3518_release_all(tsdata);
+		mutex_unlock(&tsdata->report_lock);
+	}
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1390,6 +1746,14 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	int ret = 0;
+
+	if (tsdata->irq_wake) {
+		disable_irq_wake(client->irq);
+		tsdata->irq_wake = false;
+	}
+
+	if (tsdata->gesture)
+		return 0;
 
 	if (device_may_wakeup(dev))
 		return 0;
@@ -1456,6 +1820,8 @@ static const struct edt_i2c_chip_data edt_ft5x06_data = {
 
 static const struct edt_i2c_chip_data edt_ft3518_data = {
 	.max_support_points = 10,
+	.drop_unused = true,
+	.has_gesture = true,
 };
 
 static const struct edt_i2c_chip_data edt_ft5452_data = {

@@ -119,6 +119,7 @@ struct qcom_pas {
 
 	phys_addr_t mem_phys;
 	phys_addr_t dtb_mem_phys;
+	phys_addr_t extra_mem_phys;
 	phys_addr_t mem_reloc;
 	phys_addr_t dtb_mem_reloc;
 	phys_addr_t region_assign_phys[MAX_ASSIGN_COUNT];
@@ -127,6 +128,8 @@ struct qcom_pas {
 
 	size_t mem_size;
 	size_t dtb_mem_size;
+	size_t extra_mem_size;
+	bool extra_mem_mapped;
 	size_t region_assign_size[MAX_ASSIGN_COUNT];
 
 	int region_assign_idx;
@@ -362,18 +365,27 @@ static int qcom_pas_start(struct rproc *rproc)
 	if (ret)
 		goto release_pas_metadata;
 
+	if (pas->extra_mem_size) {
+		ret = qcom_pas_map_carveout(rproc, pas->extra_mem_phys,
+					    pas->extra_mem_size);
+		if (!ret)
+			pas->extra_mem_mapped = true;
+		else if (ret != -EEXIST)
+			goto unmap_carveout;
+	}
+
 	ret = qcom_pas_prepare_and_auth_reset(pas->pas_ctx);
 	if (ret) {
 		dev_err(pas->dev,
 			"failed to authenticate image and release reset\n");
-		goto unmap_carveout;
+		goto unmap_extra_carveout;
 	}
 
 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
 	if (ret == -ETIMEDOUT) {
 		dev_err(pas->dev, "start timed out\n");
 		qcom_pas_shutdown(pas->pas_id);
-		goto unmap_carveout;
+		goto unmap_extra_carveout;
 	}
 
 	qcom_pas_metadata_release(pas->pas_ctx);
@@ -385,7 +397,19 @@ static int qcom_pas_start(struct rproc *rproc)
 
 	return 0;
 
+unmap_extra_carveout:
+	if (pas->extra_mem_mapped) {
+		qcom_pas_unmap_carveout(rproc, pas->extra_mem_phys,
+					pas->extra_mem_size);
+		pas->extra_mem_mapped = false;
+	}
 unmap_carveout:
+	if (pas->extra_mem_mapped) {
+		qcom_pas_unmap_carveout(rproc, pas->extra_mem_phys,
+					pas->extra_mem_size);
+		pas->extra_mem_mapped = false;
+	}
+
 	qcom_pas_unmap_carveout(rproc, pas->mem_phys, pas->mem_size);
 release_pas_metadata:
 	qcom_pas_metadata_release(pas->pas_ctx);
@@ -456,6 +480,12 @@ static int qcom_pas_stop(struct rproc *rproc)
 			ret = dtb_ret;
 
 		qcom_pas_unmap_carveout(rproc, pas->dtb_mem_phys, pas->dtb_mem_size);
+	}
+
+	if (pas->extra_mem_mapped) {
+		qcom_pas_unmap_carveout(rproc, pas->extra_mem_phys,
+					pas->extra_mem_size);
+		pas->extra_mem_mapped = false;
 	}
 
 	qcom_pas_unmap_carveout(rproc, pas->mem_phys, pas->mem_size);
@@ -770,6 +800,11 @@ static int qcom_pas_alloc_memory_region(struct qcom_pas *pas)
 	if (IS_ERR(pas->dtb_pas_ctx))
 		return PTR_ERR(pas->dtb_pas_ctx);
 
+	if (!pas->region_assign_idx &&
+	    !of_reserved_mem_region_to_resource(pas->dev->of_node, 2, &res)) {
+		pas->extra_mem_phys = res.start;
+		pas->extra_mem_size = resource_size(&res);
+	}
 	return 0;
 }
 
@@ -1089,6 +1124,22 @@ static const struct tmd_name cdsp_tmd_name[] = {
 	{ .name = "cdsp_sw", .id = QCOM_TMD_CDSP_SW },
 };
 
+static const struct tmd_name sm8650_cdsp_tmd_name[] = {
+	{ .name = "cdsp_sw", .id = QCOM_TMD_CDSP_SW },
+	{ .name = "cdsp_sw_hvx", .id = QCOM_TMD_CDSP_SW_HVX },
+	{ .name = "cdsp_sw_hmx", .id = QCOM_TMD_CDSP_SW_HMX },
+	{ .name = "cdsp_hw", .id = QCOM_TMD_CDSP_HW },
+};
+
+static const struct tmd_name glymur_cdsp_tmd_name[] = {
+	{ .name = "cdsp_sw", .id = QCOM_TMD_CDSP_SW },
+	{ .name = "cdsp_hw", .id = QCOM_TMD_CDSP_HW },
+	{ .name = "cdsp_sw_hvx", .id = QCOM_TMD_CDSP_SW_HVX },
+	{ .name = "cdsp_sw_hmx", .id = QCOM_TMD_CDSP_SW_HMX },
+	{ .name = "cdsp_hw_hvx", .id = QCOM_TMD_CDSP_HW_HVX },
+	{ .name = "cdsp_hw_hmx", .id = QCOM_TMD_CDSP_HW_HMX },
+};
+
 static const struct tmd_name modem_tmd_name[] = {
 	{ .name = "pa", .id = QCOM_TMD_PA },
 	{ .name = "modem", .id = QCOM_TMD_MODEM },
@@ -1137,6 +1188,22 @@ static const struct qcom_pas_data sm6350_adsp_resource = {
 	.firmware_name = "adsp.mdt",
 	.pas_id = 1,
 	.auto_boot = true,
+	.proxy_pd_names = (char*[]){
+		"lcx",
+		"lmx",
+		NULL
+	},
+	.load_state = "adsp",
+	.ssr_name = "lpass",
+	.sysmon_name = "adsp",
+	.ssctl_id = 0x14,
+};
+
+static const struct qcom_pas_data sm7250_adsp_resource = {
+	.crash_reason_smem = 423,
+	.firmware_name = "adsp.mdt",
+	.pas_id = 1,
+	.auto_boot = false,
 	.proxy_pd_names = (char*[]){
 		"lcx",
 		"lmx",
@@ -1330,6 +1397,22 @@ static const struct qcom_pas_data sm8250_cdsp_resource = {
 	.firmware_name = "cdsp.mdt",
 	.pas_id = 18,
 	.auto_boot = true,
+	.proxy_pd_names = (char*[]){
+		"cx",
+		NULL
+	},
+	.load_state = "cdsp",
+	.ssr_name = "cdsp",
+	.sysmon_name = "cdsp",
+	.ssctl_id = 0x17,
+};
+
+/* firmware lives on the rootfs: started by userspace (nord-modem) */
+static const struct qcom_pas_data sm7250_cdsp_resource = {
+	.crash_reason_smem = 601,
+	.firmware_name = "cdsp.mdt",
+	.pas_id = 18,
+	.auto_boot = false,
 	.proxy_pd_names = (char*[]){
 		"cx",
 		NULL
@@ -1852,6 +1935,9 @@ static const struct qcom_pas_data sm8650_cdsp_resource = {
 	.region_assign_count = 1,
 	.region_assign_shared = true,
 	.region_assign_vmid = QCOM_SCM_VMID_CDSP,
+	.tmd_instance_id = 0x43,
+	.tmd_name = sm8650_cdsp_tmd_name,
+	.num_tmd = ARRAY_SIZE(sm8650_cdsp_tmd_name),
 };
 
 static const struct qcom_pas_data sm8650_mpss_resource = {
@@ -1876,6 +1962,20 @@ static const struct qcom_pas_data sm8650_mpss_resource = {
 	.region_assign_idx = 2,
 	.region_assign_count = 3,
 	.region_assign_vmid = QCOM_SCM_VMID_MSS_MSA,
+};
+
+static const struct qcom_pas_data sm8750_soccp_resource = {
+	.crash_reason_smem = 656,
+	.firmware_name = "soccp.mbn",
+	.pas_id = 51,
+	.proxy_pd_names = (char*[]){
+		"cx",
+		"mx",
+		NULL
+	},
+	.ssr_name = "soccp",
+	.sysmon_name = "soccp",
+	.auto_boot = true,
 };
 
 static const struct qcom_pas_data sm8750_mpss_resource = {
@@ -1917,6 +2017,30 @@ static const struct qcom_pas_data kaanapali_soccp_resource = {
 	.sysmon_name = "soccp",
 	.auto_boot = true,
 	.early_boot = true,
+};
+
+static const struct qcom_pas_data glymur_cdsp_resource = {
+	.crash_reason_smem = 601,
+	.firmware_name = "cdsp.mdt",
+	.dtb_firmware_name = "cdsp_dtb.mdt",
+	.pas_id = 18,
+	.dtb_pas_id = 0x25,
+	.minidump_id = 7,
+	.auto_boot = true,
+	.proxy_pd_names = (char*[]){
+		"cx",
+		"mxc",
+		"nsp",
+		NULL
+	},
+	.load_state = "cdsp",
+	.ssr_name = "cdsp",
+	.sysmon_name = "cdsp",
+	.ssctl_id = 0x17,
+	.smem_host_id = 5,
+	.tmd_instance_id = 0x43,
+	.tmd_name = glymur_cdsp_tmd_name,
+	.num_tmd = ARRAY_SIZE(glymur_cdsp_tmd_name),
 };
 
 static const struct qcom_pas_data glymur_soccp_resource = {
@@ -1992,6 +2116,7 @@ static const struct qcom_pas_data eliza_cdsp_resource = {
 static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,eliza-adsp-pas", .data = &sm8550_adsp_resource },
 	{ .compatible = "qcom,eliza-cdsp-pas", .data = &eliza_cdsp_resource },
+	{ .compatible = "qcom,glymur-cdsp-pas", .data = &glymur_cdsp_resource },
 	{ .compatible = "qcom,glymur-soccp-pas", .data = &glymur_soccp_resource },
 	{ .compatible = "qcom,hawi-cdsp-pas", .data = &hawi_cdsp_resource },
 	{ .compatible = "qcom,kaanapali-soccp-pas", .data = &kaanapali_soccp_resource },
@@ -2051,6 +2176,9 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm6375-adsp-pas", .data = &sm6350_adsp_resource },
 	{ .compatible = "qcom,sm6375-cdsp-pas", .data = &sm8150_cdsp_resource },
 	{ .compatible = "qcom,sm6375-mpss-pas", .data = &sm6375_mpss_resource },
+	{ .compatible = "qcom,sm7250-adsp-pas", .data = &sm7250_adsp_resource },
+	{ .compatible = "qcom,sm7250-cdsp-pas", .data = &sm7250_cdsp_resource },
+	{ .compatible = "qcom,sm7250-mpss-pas", .data = &mpss_resource_init },
 	{ .compatible = "qcom,sm8150-adsp-pas", .data = &sm8150_adsp_resource },
 	{ .compatible = "qcom,sm8150-cdsp-pas", .data = &sm8150_cdsp_resource },
 	{ .compatible = "qcom,sm8150-mpss-pas", .data = &mpss_resource_init },
@@ -2073,6 +2201,7 @@ static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,sm8650-cdsp-pas", .data = &sm8650_cdsp_resource },
 	{ .compatible = "qcom,sm8650-mpss-pas", .data = &sm8650_mpss_resource },
 	{ .compatible = "qcom,sm8750-mpss-pas", .data = &sm8750_mpss_resource },
+	{ .compatible = "qcom,sm8750-soccp-pas", .data = &sm8750_soccp_resource },
 	{ .compatible = "qcom,x1e80100-adsp-pas", .data = &x1e80100_adsp_resource },
 	{ .compatible = "qcom,x1e80100-cdsp-pas", .data = &x1e80100_cdsp_resource },
 	{ },

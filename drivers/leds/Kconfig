@@ -137,6 +137,19 @@ config LEDS_AW200XX
 	  To compile this driver as a module, choose M here: the module
 	  will be called leds-aw200xx.
 
+config LEDS_AW21018
+	tristate "LED support for Awinic AW21018"
+	depends on LEDS_CLASS
+	depends on I2C
+	depends on GPIOLIB || COMPILE_TEST
+	help
+	  This option enables support for the Awinic AW21018, an 18-channel
+	  constant-current LED driver with 12-bit PWM, programmed over I2C.
+	  The Nothing Phone (1) drives its Glyph lights with it.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called leds-aw21018.
+
 config LEDS_AW2013
 	tristate "LED support for Awinic AW2013"
 	depends on LEDS_CLASS && I2C && OF
@@ -284,6 +297,17 @@ config LEDS_LM3642
 	  The LM3642 is a 4MHz fixed-frequency synchronous boost
 	  converter plus 1.5A constant current driver for a high-current
 	  white LED.
+
+config LEDS_LM3644
+	tristate "LED support for TI LM3644 torch"
+	depends on LEDS_CLASS && I2C && OF
+	depends on GPIOLIB
+	select REGMAP_I2C
+	help
+	  This option enables support for the Texas Instruments LM3644 and
+	  LM3644TT dual-channel flash LED controllers, used as a torch.
+
+	  This driver can be built as a module, it will be called "leds-lm3644".
 
 config LEDS_LM3692X
 	tristate "LED support for LM3692x Chips"
@@ -863,6 +887,17 @@ config LEDS_SC27XX_BLTC
 
 	  This driver can also be built as a module. If so the module will be
 	  called leds-sc27xx-bltc.
+
+config LEDS_SGM37604A
+	tristate "LED support for the SG Micro SGM37604A"
+	depends on LEDS_CLASS && I2C
+	select REGMAP_I2C
+	help
+	  Say Y here to include support for the SG Micro SGM37604A, a
+	  four-string white LED driver used for display backlights.
+
+	  This driver can also be built as a module. If so the module will be
+	  called leds-sgm37604a.
 
 config LEDS_UPBOARD
 	tristate "LED support for the UP board"

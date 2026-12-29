@@ -538,12 +538,19 @@ static int qcom_vadc7_scale_hw_calib_therm(
 	s64 resistance = adc_code;
 	int ret, result;
 
-	if (adc_code >= RATIO_MAX_ADC7)
+	if (adc_code >= data->full_scale_code_raw)
 		return -EINVAL;
 
 	/* (ADC code * R_PULLUP (100Kohm)) / (full_scale_code - ADC code)*/
 	resistance *= R_PU_100K;
-	resistance = div64_s64(resistance, RATIO_MAX_ADC7 - adc_code);
+	resistance = div64_s64(resistance, data->full_scale_code_raw - adc_code);
+
+	/*
+	 * With a 16-bit full scale, the codes just below it give more than
+	 * INT_MAX ohms. Saturate, so an open thermistor reads cold instead of
+	 * wrapping to the hot end of the table.
+	 */
+	resistance = min_t(s64, resistance, INT_MAX);
 
 	ret = qcom_vadc_map_voltage_temp(adcmap7_100k,
 				 ARRAY_SIZE(adcmap7_100k),
@@ -687,6 +694,23 @@ u16 qcom_adc_tm5_gen2_temp_res_scale(int temp)
 	return div64_s64(resistance * RATIO_MAX_ADC7, resistance + R_PU_100K);
 }
 EXPORT_SYMBOL(qcom_adc_tm5_gen2_temp_res_scale);
+
+/*
+ * The threshold code of a 100k thermistor in the ratiometric full scale
+ * of the ADC that measures it, as qcom_vadc7_scale_hw_calib_therm() reads
+ * it back.
+ */
+u16 qcom_adc_tm5_temp_res_scale(const struct adc5_data *data, int temp)
+{
+	s64 resistance;
+
+	resistance = qcom_vadc_map_temp_voltage(adcmap7_100k,
+						ARRAY_SIZE(adcmap7_100k), temp);
+
+	return div64_s64(resistance * data->full_scale_code_raw,
+			 resistance + R_PU_100K);
+}
+EXPORT_SYMBOL(qcom_adc_tm5_temp_res_scale);
 
 int qcom_adc5_hw_scale(enum vadc_scale_fn_type scaletype,
 		    unsigned int prescale_ratio,

@@ -5,6 +5,7 @@
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
+#include <linux/dma-map-ops.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/mm.h>
 
@@ -114,15 +115,112 @@ static int qcomtee_shm_unregister(struct tee_context *ctx, struct tee_shm *shm)
 	return 0;
 }
 
+/* Large legacy trusted applications exceed the buddy allocator's maximum
+ * order. QTEE still requires one physically contiguous, shared region.
+ * Keep ordinary allocations on the existing path and obtain larger regions
+ * from CMA, with the same SHM bridge registration and userspace mapping.
+ */
+static bool qcomtee_shm_needs_cma(size_t size)
+{
+	return size > (PAGE_SIZE << MAX_PAGE_ORDER);
+}
+
+/* Ordinary sizes from ZONE_DMA32, for 32-bit legacy application addresses.
+ * Freed by tee_dyn_shm_free_helper(), like the helper's own allocations.
+ */
+static int qcomtee_shm_alloc_below_4g(struct tee_shm *shm, size_t size)
+{
+	size_t nr_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	struct page **pages;
+	size_t i;
+	int ret;
+
+	if (!nr_pages)
+		return -EINVAL;
+	shm->kaddr = alloc_pages_exact(nr_pages * PAGE_SIZE,
+				       GFP_KERNEL | GFP_DMA32 | __GFP_ZERO |
+				       __GFP_NOWARN);
+	if (!shm->kaddr)
+		return -ENOMEM;
+	shm->paddr = virt_to_phys(shm->kaddr);
+	shm->size = nr_pages * PAGE_SIZE;
+	pages = kcalloc(nr_pages, sizeof(*pages), GFP_KERNEL);
+	if (!pages) {
+		ret = -ENOMEM;
+		goto free_pages;
+	}
+	for (i = 0; i < nr_pages; i++)
+		pages[i] = virt_to_page((u8 *)shm->kaddr + i * PAGE_SIZE);
+	shm->pages = pages;
+	shm->num_pages = nr_pages;
+	ret = qcomtee_shm_register(shm->ctx, shm, pages, nr_pages,
+				   (unsigned long)shm->kaddr);
+	if (!ret)
+		return 0;
+	kfree(pages);
+	shm->pages = NULL;
+ free_pages:
+	free_pages_exact(shm->kaddr, nr_pages * PAGE_SIZE);
+	shm->kaddr = NULL;
+	return ret;
+}
+
 static int pool_op_alloc(struct tee_shm_pool *pool, struct tee_shm *shm,
 			 size_t size, size_t align)
 {
-	return tee_dyn_shm_alloc_helper(shm, size, align, qcomtee_shm_register);
+	struct page *page;
+	size_t count, i;
+	int ret;
+
+	if (IS_ENABLED(CONFIG_QCOMTEE_SHM_BELOW_4G) &&
+	    !qcomtee_shm_needs_cma(size) &&
+	    !qcomtee_shm_alloc_below_4g(shm, size))
+		return 0;
+	if (!qcomtee_shm_needs_cma(size))
+		return tee_dyn_shm_alloc_helper(shm, size, align,
+					      qcomtee_shm_register);
+	if (size > SIZE_MAX - PAGE_SIZE + 1)
+		return -EINVAL;
+	count = DIV_ROUND_UP(size, PAGE_SIZE);
+	shm->pages = kcalloc(count, sizeof(*shm->pages), GFP_KERNEL);
+	if (!shm->pages)
+		return -ENOMEM;
+	page = dma_alloc_from_contiguous(NULL, count, 0, false);
+	if (!page) {
+		ret = -ENOMEM;
+		goto free_array;
+	}
+	shm->kaddr = page_address(page);
+	shm->paddr = page_to_phys(page);
+	shm->size = count * PAGE_SIZE;
+	shm->num_pages = count;
+	memset(shm->kaddr, 0, shm->size);
+	for (i = 0; i < count; i++)
+		shm->pages[i] = page + i;
+	ret = qcomtee_shm_register(shm->ctx, shm, shm->pages, count,
+				   (unsigned long)shm->kaddr);
+	if (!ret)
+		return 0;
+	dma_release_from_contiguous(NULL, page, count);
+	shm->kaddr = NULL;
+ free_array:
+	kfree(shm->pages);
+	shm->pages = NULL;
+	return ret;
 }
 
 static void pool_op_free(struct tee_shm_pool *pool, struct tee_shm *shm)
 {
-	tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
+	if (!qcomtee_shm_needs_cma(shm->size)) {
+		tee_dyn_shm_free_helper(shm, qcomtee_shm_unregister);
+		return;
+	}
+	qcomtee_shm_unregister(shm->ctx, shm);
+	memzero_explicit(shm->kaddr, shm->size);
+	dma_release_from_contiguous(NULL, shm->pages[0], shm->num_pages);
+	kfree(shm->pages);
+	shm->pages = NULL;
+	shm->kaddr = NULL;
 }
 
 static void pool_op_destroy_pool(struct tee_shm_pool *pool)

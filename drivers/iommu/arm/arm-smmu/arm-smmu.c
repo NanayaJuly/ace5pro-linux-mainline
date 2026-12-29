@@ -286,6 +286,16 @@ static void arm_smmu_tlb_inv_range_s1(unsigned long iova, size_t size,
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	int idx = cfg->cbndx;
 
+	/*
+	 * Override the step granule with the minimum supported page size.
+	 * Placed here (rather than in tlb_add_page alone) to cover both
+	 * TLBIVAL and TLBIVA paths.
+	 */
+	if (cfg->force_min_tlbival_granule) {
+		WARN_ON_ONCE(!smmu_domain->domain.pgsize_bitmap);
+		granule = 1UL << __ffs(smmu_domain->domain.pgsize_bitmap);
+	}
+
 	if (smmu->features & ARM_SMMU_FEAT_COHERENT_WALK)
 		wmb();
 
@@ -913,6 +923,22 @@ static void arm_smmu_destroy_domain_context(struct arm_smmu_domain *smmu_domain)
 	arm_smmu_rpm_put(smmu);
 }
 
+/* Whether the firmware asks for DMA of the device to go on through attach. */
+static bool arm_smmu_dev_has_direct_regions(struct device *dev)
+{
+	struct iommu_resv_region *region;
+	bool direct = false;
+	LIST_HEAD(regions);
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list)
+		direct |= region->type == IOMMU_RESV_DIRECT ||
+			  region->type == IOMMU_RESV_DIRECT_RELAXABLE;
+	iommu_put_resv_regions(dev, &regions);
+
+	return direct;
+}
+
 static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 {
 	struct arm_smmu_domain *smmu_domain;
@@ -931,6 +957,18 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 	mutex_init(&smmu_domain->init_mutex);
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
+
+	/*
+	 * A device the firmware left running, such as a display scanning out
+	 * the bootloader's splash, keeps reading through the attach. The core
+	 * maps its direct regions before the first attach only into a domain
+	 * with page tables, so this one gets its context now; a failure here
+	 * is left for the attach to report.
+	 */
+	if (arm_smmu_dev_has_direct_regions(dev) && arm_smmu_rpm_get(smmu) >= 0) {
+		arm_smmu_init_domain_context(smmu_domain, smmu, dev);
+		arm_smmu_rpm_put(smmu);
+	}
 
 	return &smmu_domain->domain;
 }
@@ -1162,6 +1200,34 @@ static void arm_smmu_master_install_s2crs(struct arm_smmu_master_cfg *cfg,
 	}
 }
 
+/*
+ * What the firmware has a device read at its own address, the memory a
+ * bootloader's picture is scanned out of, is read without a pause: a domain
+ * a driver made gets it mapped, as the default domain has it, before the
+ * device's streams switch over.
+ */
+static int arm_smmu_map_direct_regions(struct iommu_domain *domain,
+				       struct device *dev)
+{
+	struct iommu_resv_region *region;
+	LIST_HEAD(regions);
+	int ret = 0;
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list) {
+		if (region->type != IOMMU_RESV_DIRECT)
+			continue;
+
+		ret = iommu_map(domain, region->start, region->start,
+				region->length, region->prot, GFP_KERNEL);
+		if (ret)
+			break;
+	}
+	iommu_put_resv_regions(dev, &regions);
+
+	return ret;
+}
+
 static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 			       struct iommu_domain *old)
 {
@@ -1200,6 +1266,12 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev,
 	if (smmu_domain->smmu != smmu) {
 		ret = -EINVAL;
 		goto rpm_put;
+	}
+
+	if (domain->type == IOMMU_DOMAIN_UNMANAGED) {
+		ret = arm_smmu_map_direct_regions(domain, dev);
+		if (ret)
+			goto rpm_put;
 	}
 
 	/* Looks ok, so add the device to the domain */

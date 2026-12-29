@@ -8,3 +8,5 @@ obj-$(CONFIG_OPTEE) += optee/
 obj-$(CONFIG_AMDTEE) += amdtee/
 obj-$(CONFIG_ARM_TSTEE) += tstee/
 obj-$(CONFIG_QCOMTEE) += qcomtee/
+obj-$(CONFIG_TRUSTONIC_TEE) += trustonic/
+obj-$(CONFIG_BEANPOD_TEE) += beanpod/

@@ -16,6 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/io.h>
@@ -162,6 +163,51 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode, bool ignore_susphy)
 }
 EXPORT_SYMBOL_GPL(dwc3_set_prtcap);
 
+/*
+ * A four-lane DisplayPort session takes the SuperSpeed PHY, and its PIPE
+ * clock, away from a running controller. The SuperSpeed side does not recover
+ * from that by itself, nor with a device soft reset, so start over from a full
+ * reset, as after a probe.
+ */
+static int dwc3_core_restart(struct dwc3 *dwc)
+{
+	int ret;
+
+	if (!dwc->core_down)
+		dwc3_core_exit(dwc);
+	dwc->core_down = true;
+
+	ret = dwc->glue_ops->core_reset(dwc);
+	if (ret)
+		return ret;
+
+	/* The glue owns the clocks and resets, and has them back on. */
+	ret = dwc3_core_init(dwc);
+	if (ret)
+		return ret;
+
+	dwc->core_down = false;
+	dwc->host_ran = false;
+
+	return 0;
+}
+
+static bool dwc3_needs_restart(struct dwc3 *dwc, u32 desired_dr_role)
+{
+	if (!dwc->glue_ops || !dwc->glue_ops->core_reset)
+		return false;
+
+	if (dwc->core_down)
+		return true;
+
+	/* Never under a running host: the partner is in use. */
+	if (desired_dr_role == DWC3_GCTL_PRTCAP_HOST &&
+	    dwc->current_dr_role == DWC3_GCTL_PRTCAP_HOST)
+		return false;
+
+	return dwc->host_ran && READ_ONCE(dwc->role_attached);
+}
+
 static void __dwc3_set_mode(struct work_struct *work)
 {
 	struct dwc3 *dwc = work_to_dwc(work);
@@ -169,6 +215,7 @@ static void __dwc3_set_mode(struct work_struct *work)
 	int ret;
 	u32 reg;
 	u32 desired_dr_role;
+	bool restart;
 	int i;
 
 	mutex_lock(&dwc->mutex);
@@ -184,7 +231,8 @@ static void __dwc3_set_mode(struct work_struct *work)
 	if (!desired_dr_role)
 		goto out;
 
-	if (desired_dr_role == dwc->current_dr_role)
+	restart = dwc3_needs_restart(dwc, desired_dr_role);
+	if (desired_dr_role == dwc->current_dr_role && !restart)
 		goto out;
 
 	if (desired_dr_role == DWC3_GCTL_PRTCAP_OTG && dwc->edev)
@@ -207,6 +255,16 @@ static void __dwc3_set_mode(struct work_struct *work)
 		break;
 	default:
 		break;
+	}
+
+	if (restart) {
+		ret = dwc3_core_restart(dwc);
+		if (ret) {
+			dev_err(dwc->dev, "failed to restart the controller: %d\n", ret);
+			/* No role, so power management leaves the core alone. */
+			dwc->current_dr_role = 0;
+			goto out;
+		}
 	}
 
 	/*
@@ -241,17 +299,24 @@ static void __dwc3_set_mode(struct work_struct *work)
 
 	switch (desired_dr_role) {
 	case DWC3_GCTL_PRTCAP_HOST:
+		/*
+		 * Put the PHYs in host mode before the xHCI starts its ports, as
+		 * dwc3_core_init_mode() does. An eUSB2 repeater applies its host
+		 * settings in set_mode(), and an xHCI that skips PHY
+		 * initialization no longer does this itself.
+		 */
+		for (i = 0; i < dwc->num_usb2_ports; i++)
+			phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
+		for (i = 0; i < dwc->num_usb3_ports; i++)
+			phy_set_mode(dwc->usb3_generic_phy[i], PHY_MODE_USB_HOST);
+
+		dwc->host_ran = true;
 		ret = dwc3_host_init(dwc);
 		if (ret) {
 			dev_err(dwc->dev, "failed to initialize host\n");
 		} else {
 			if (dwc->usb2_phy)
 				otg_set_vbus(dwc->usb2_phy->otg, true);
-
-			for (i = 0; i < dwc->num_usb2_ports; i++)
-				phy_set_mode(dwc->usb2_generic_phy[i], PHY_MODE_USB_HOST);
-			for (i = 0; i < dwc->num_usb3_ports; i++)
-				phy_set_mode(dwc->usb3_generic_phy[i], PHY_MODE_USB_HOST);
 
 			if (dwc->dis_split_quirk) {
 				reg = dwc3_readl(dwc, DWC3_GUCTL3);
@@ -1694,6 +1759,9 @@ static void dwc3_get_software_properties(struct dwc3 *dwc,
 	if (properties->needs_full_reinit)
 		dwc->needs_full_reinit = true;
 
+	if (properties->xhci_reset_on_resume)
+		dwc->xhci_reset_on_resume = true;
+
 	dwc->gsbuscfg0_reqinfo = DWC3_GSBUSCFG0_REQINFO_UNSPECIFIED;
 
 	if (properties->gsbuscfg0_reqinfo !=
@@ -2482,7 +2550,8 @@ void dwc3_core_remove(struct dwc3 *dwc)
 	dwc3_core_exit_mode(dwc);
 	dwc3_debugfs_exit(dwc);
 
-	dwc3_core_exit(dwc);
+	if (!dwc->core_down)
+		dwc3_core_exit(dwc);
 	dwc3_ulpi_exit(dwc);
 
 	pm_runtime_allow(dwc->dev);
@@ -2570,8 +2639,18 @@ static int dwc3_suspend_common(struct dwc3 *dwc, pm_message_t msg)
 		dwc3_core_exit(dwc);
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
+		/*
+		 * A port in USB4 tunnel (CIO) mode stays connected across
+		 * suspend through the host router: keep the core and its PHYs
+		 * initialized so the xHCI ports keep their state.
+		 */
+		dwc->keep_core_for_tunnel = !PMSG_IS_AUTO(msg) &&
+			pm_suspend_target_state != PM_SUSPEND_ON &&
+			device_property_present(dwc->dev, "usb4-host-interface") &&
+			(dwc3_readl(dwc, DWC3_CIOCTRL(0)) & DWC3_CIOCTRL_CIO_EN);
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+		    ((!device_may_wakeup(dwc->dev) && !dwc->keep_core_for_tunnel) ||
+		     dwc->needs_full_reinit)) {
 			dwc3_core_exit(dwc);
 			break;
 		}
@@ -2635,7 +2714,8 @@ static int dwc3_resume_common(struct dwc3 *dwc, pm_message_t msg)
 		break;
 	case DWC3_GCTL_PRTCAP_HOST:
 		if (!PMSG_IS_AUTO(msg) &&
-		    (!device_may_wakeup(dwc->dev) || dwc->needs_full_reinit)) {
+		    ((!device_may_wakeup(dwc->dev) && !dwc->keep_core_for_tunnel) ||
+		     dwc->needs_full_reinit)) {
 			ret = dwc3_core_init_for_resume(dwc);
 			if (ret)
 				return ret;

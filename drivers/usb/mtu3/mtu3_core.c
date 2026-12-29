@@ -659,8 +659,11 @@ static void mtu3_regs_init(struct mtu3 *mtu)
 
 	/* U2/U3 detected by HW */
 	mtu3_writel(mbase, U3D_DEVICE_CONF, 0);
-	/* vbus detected by HW */
-	mtu3_clrbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
+	/* vbus detected by HW, unless it is not wired to the controller */
+	if (mtu->ssusb->force_vbus)
+		mtu3_setbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
+	else
+		mtu3_clrbits(mbase, U3D_MISC_CTRL, VBUS_FRC_EN | VBUS_ON);
 	/* use new QMU format when HW version >= 0x1003 */
 	if (mtu->gen2cp)
 		mtu3_writel(mbase, U3D_QFCR, ~0x0);
@@ -1011,13 +1014,20 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb)
 	mtu3_hw_exit(mtu);
 }
 
-bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
+bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
 
 	/* host only, should wait for ip sleep */
 	if (!mtu)
 		return true;
+
+	/*
+	 * System suspend already pulled D+ down in ssusb_gadget_suspend(),
+	 * and the IP cannot enter sleep when D+ is not pulled up.
+	 */
+	if (!PMSG_IS_AUTO(msg))
+		return false;
 
 	/* device is started and pullup D+, ip can sleep */
 	if (mtu->is_active && mtu->softconnect)

@@ -211,11 +211,55 @@ config BATTERY_PMU
 config BATTERY_QCOM_BATTMGR
 	tristate "Qualcomm PMIC GLINK battery manager support"
 	depends on QCOM_PMIC_GLINK
+	depends on I2C || !I2C
 	select AUXILIARY_BUS
 	help
 	  Say Y here to enable the Qualcomm PMIC GLINK power supply driver,
 	  which is used on modern Qualcomm platforms to provide battery and
 	  power supply information.
+
+config CHARGER_SC8517
+	tristate "Southchip SC8517 SuperVOOC direct charger"
+	depends on I2C && GPIOLIB && BATTERY_QCOM_BATTMGR
+	select REGMAP_I2C
+	help
+	  Enable the SC8517 direct charging path and SuperVOOC adapter protocol.
+	  The driver uses a discrete fuel gauge and the Qualcomm PMIC GLINK
+	  USB supply to negotiate charging and restore the normal charger path.
+
+config OPLUS_SVOOC
+	tristate
+
+config OPLUS_SVOOC_KUNIT_TEST
+	tristate "KUnit tests for the Oplus SuperVOOC protocol" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	select OPLUS_SVOOC
+	default KUNIT_ALL_TESTS
+	help
+	  Unit tests for the SuperVOOC adapter protocol library.
+
+config CHARGER_SC8547
+	tristate "Southchip SC8547A/SC8547D charge pump"
+	depends on I2C
+	select REGMAP_I2C
+	select AUXILIARY_BUS
+	help
+	  Say Y or M here to enable the Southchip SC8547A or SC8547D 2:1
+	  switched capacitor charge pump. It reports its state and faults
+	  and is switched on only by a direct charging driver, such as the
+	  one for its SuperVOOC PHY.
+
+config CHARGER_SC8547_SVOOC
+	tristate "SuperVOOC charging through the SC8547A/SC8547D VOOC PHY"
+	depends on CHARGER_SC8547 && BATTERY_QCOM_BATTMGR
+	depends on IIO && MULTIPLEXER
+	select OPLUS_SVOOC
+	help
+	  Say Y or M here to charge from Oplus SuperVOOC adapters through the
+	  VOOC PHY of an SC8547A or SC8547D charge pump, with an optional
+	  second pump.
+	  The Qualcomm PMIC GLINK USB supply detects the charger and gives
+	  up its input while the pumps charge.
 
 config BATTERY_OLPC
 	tristate "One Laptop Per Child battery"
@@ -282,6 +326,15 @@ config BATTERY_WM97XX
 	depends on TOUCHSCREEN_WM97XX=y
 	help
 	  Say Y to enable support for battery measured by WM97xx aux port.
+
+config BATTERY_SM5602
+	tristate "Silicon Mitus SM5602 fuel gauge"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Driver for the Silicon Mitus SM5602 fuel gauge, which is used in
+	  Motorola phones such as the Moto G42. It reads the gauge out, and
+	  loads the Moto G42's battery model into one that lost it.
 
 config BATTERY_SBS
 	tristate "SBS Compliant gas gauge"
@@ -429,6 +482,17 @@ config AXP288_FUEL_GAUGE
 	  monitoring as well as alerts for battery over/under voltage and
 	  over/under temperature.
 
+config BATTERY_SM5714
+	tristate "Silicon Mitus SM5714 fuel gauge and charger"
+	depends on I2C && IIO
+	help
+	  Say Y to read the battery state of charge, voltage, current and
+	  charging status from the Silicon Mitus SM5714 fuel gauge, as in
+	  the Samsung Galaxy Tab S7 FE. The driver writes no gauge setting and
+	  relies on the battery model the vendor firmware loaded. It sets the
+	  charge rate for wall chargers and stops charging when the battery
+	  thermistor reads too cold or too hot.
+
 config BATTERY_MAX17040
 	tristate "Maxim MAX17040/17041/17043 family Fuel Gauge"
 	depends on I2C && IIO
@@ -514,6 +578,48 @@ config BATTERY_RX51
 	help
 	  Say Y here to enable support for battery information on Nokia
 	  RX-51, also known as N900 tablet.
+
+config CHARGER_CPS8601
+	tristate "CPS8601 stylus wireless charger"
+	depends on I2C
+	depends on OF
+	select REGMAP_I2C
+	help
+	  Say Y here to enable the ConvenientPower CPS8601 wireless power
+	  transmitter that charges the stylus of the OnePlus Pad 3. The
+	  stylus' charge state is reported as a power supply.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called cps8601-pen-charger.
+
+config CHARGER_MT5806
+	tristate "MT5806 stylus wireless charger"
+	depends on I2C
+	depends on OF
+	select FW_LOADER
+	select REGMAP_I2C
+	help
+	  Say Y here to enable the MediaTek MT5806 wireless power
+	  transmitter that charges the stylus of the OnePlus Pad 4. The coil
+	  is fed by a boost converter driven over PMIC GLINK, and the stylus'
+	  charge state is reported as a power supply.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called mt5806-pen-charger.
+
+config CHARGER_NU1669
+	tristate "Nuvolta NU1669 wireless power receiver and transmitter"
+	depends on I2C
+	depends on GPIOLIB
+	select REGMAP_I2C
+	help
+	  Say Y here to enable the Nuvolta NU1669 Qi wireless power
+	  receiver. The driver keeps the receiver enabled and reports the
+	  wireless input as a power supply. Where the board supplies the
+	  coil, it also transmits power to another device on request.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called nu1669-charger.
 
 config CHARGER_CPCAP
 	tristate "CPCAP PMIC Charger Driver"
@@ -705,6 +811,15 @@ config CHARGER_MP2629
 	  Battery charger. This driver provides Battery charger power management
 	  functions on the systems.
 
+config CHARGER_MP2650
+	tristate "Monolithic Power Systems MP2650 2S-4S battery charger"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y or M here to enable support for the Monolithic Power Systems
+	  MP2650 buck-boost switching charger for 2S to 4S Li-ion batteries
+	  with USB Power Delivery and BC1.2 input limit tracking.
+
 config CHARGER_MT6360
 	tristate "Mediatek MT6360 Charger Driver"
 	depends on MFD_MT6360
@@ -730,6 +845,16 @@ config CHARGER_MT6370
 
 	  This driver can also be built as a module. If so, the module
 	  will be called "mt6370-charger".
+
+config CHARGER_MT6375
+	tristate "MediaTek MT6375 Charger Driver"
+	depends on MFD_MT6375
+	help
+	  Say Y here to enable support for the switching battery charger
+	  integrated in the MediaTek MT6375 SubPMIC.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called "mt6375-charger".
 
 config CHARGER_QCOM_SMBB
 	tristate "Qualcomm Switch-Mode Battery Charger and Boost"
@@ -877,6 +1002,7 @@ config CHARGER_S2M
 config CHARGER_SGM41542
 	tristate "SGM41542 charger driver"
 	depends on I2C
+	depends on EXTCON || !EXTCON
 	depends on GPIOLIB || COMPILE_TEST
 	depends on REGULATOR
 	select REGMAP_I2C
@@ -1182,6 +1308,31 @@ config CHARGER_QCOM_SMB2
 	  adds support for the SMB2 switch mode battery charger found
 	  in PMI8998 and related PMICs.
 
+config CHARGER_QCOM_PM7250B
+	tristate "Qualcomm PM7250B charger status and charge control"
+	depends on MFD_SPMI_PMIC
+	help
+	  Say Y here to report the state of the SMB5 charger in PM7250B
+	  and to allow userspace to stop and resume battery charging
+	  through the charge_behaviour property (bypass charging). The
+	  driver only ever writes the charge enable command bit, and only
+	  on request; it does not touch any voltage or current limit.
+
+config CHARGER_QCOM_SMB5
+	tristate "Qualcomm PM8150B PMIC charger driver"
+	depends on MFD_SPMI_PMIC
+	depends on IIO
+	help
+	  Say Y or M here to enable basic USB charging through the SMB5
+	  charger block found in the Qualcomm PM8150B PMIC.
+
+config BATTERY_QCOM_FG
+	tristate "Qualcomm PMIC fuel gauge driver"
+	depends on MFD_SPMI_PMIC
+	help
+	  Say Y or M here to enable battery monitoring through the fuel gauge
+	  found in the Qualcomm PM8150B and related PMICs.
+
 config FUEL_GAUGE_MM8013
 	tristate "Mitsumi MM8013 fuel gauge driver"
 	depends on I2C
@@ -1204,3 +1355,11 @@ config MACSMC_POWER
 	  Say Y or M here if you have an Apple Silicon based Mac.
 
 endif # POWER_SUPPLY
+
+config BATTERY_BARBET
+	tristate "Google Pixel 5a battery gauge"
+	depends on IIO
+	depends on SPMI
+	help
+	  Say Y to report the Pixel 5a battery voltage and a voltage-derived
+	  state of charge from the PM7250B VADC.

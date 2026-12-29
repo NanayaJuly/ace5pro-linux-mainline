@@ -509,6 +509,10 @@ struct exynos5_usbdrd_phy_drvdata {
  * @regulators: regulators for phy
  * @sw: TypeC orientation switch handle
  * @orientation: TypeC connector orientation - normal or flipped
+ * @pipe3_ready: the PIPE3 phy is initialized, its lanes muxed for
+ *		 @pipe3_orientation
+ * @pipe3_orientation: TypeC connector orientation the PIPE3 lanes are muxed
+ *		       for
  */
 struct exynos5_usbdrd_phy {
 	struct device *dev;
@@ -532,6 +536,8 @@ struct exynos5_usbdrd_phy {
 
 	struct typec_switch_dev *sw;
 	enum typec_orientation orientation;
+	bool pipe3_ready;
+	enum typec_orientation pipe3_orientation;
 };
 
 static inline
@@ -1711,7 +1717,6 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 	void __iomem *regs_pma = phy_drd->reg_pma;
 	void __iomem *regs_phy = phy_drd->reg_phy;
 	u32 reg;
-	int ret;
 
 	exynos5_usbdrd_usbdp_g2_v4_ctrl_pma_ready(phy_drd);
 
@@ -1733,11 +1738,20 @@ static int exynos5_usbdrd_gs101_pipe3_init(struct exynos5_usbdrd_phy *phy_drd)
 		 SECPMACTL_PMA_INIT_SW_RST);
 	writel(reg, regs_phy + EXYNOS850_DRD_SECPMACTL);
 
-	ret = exynos5_usbdrd_usbdp_g2_v4_pma_check_pll_lock(phy_drd);
-	if (ret)
-		return ret;
+	/*
+	 * A lock timeout is only logged: the PIPE3 lanes can fail to lock at
+	 * init, as on a Pixel 6 at boot, while the high-speed link works
+	 * without them. Failing would take the controller down with them. The
+	 * lanes stay marked ready for this orientation, so that an orientation
+	 * change initializes them again.
+	 */
+	if (!exynos5_usbdrd_usbdp_g2_v4_pma_check_pll_lock(phy_drd))
+		exynos5_usbdrd_usbdp_g2_v4_pma_check_cdr_lock(phy_drd);
 
-	return exynos5_usbdrd_usbdp_g2_v4_pma_check_cdr_lock(phy_drd);
+	phy_drd->pipe3_ready = true;
+	phy_drd->pipe3_orientation = phy_drd->orientation;
+
+	return 0;
 }
 
 static int exynos5_usbdrd_gs101_phy_init(struct phy *phy)
@@ -1783,6 +1797,9 @@ static int exynos5_usbdrd_gs101_phy_exit(struct phy *phy)
 		ret = exynos850_usbdrd_phy_exit(phy);
 		if (ret)
 			return ret;
+	} else {
+		scoped_guard(mutex, &phy_drd->phy_mutex)
+			phy_drd->pipe3_ready = false;
 	}
 
 	exynos5_usbdrd_phy_isol(inst, true);
@@ -1902,6 +1919,17 @@ static int exynos5_usbdrd_orien_sw_set(struct typec_switch_dev *sw,
 		}
 
 		phy_drd->orientation = orientation;
+
+		/*
+		 * The PIPE3 phy muxes the SuperSpeed lanes at init. When it was
+		 * initialized before the orientation was known, e.g. at boot
+		 * with a cable attached, or for the other orientation, mux them
+		 * again: SuperSpeed only works in one orientation otherwise.
+		 */
+		if (phy_drd->pipe3_ready &&
+		    orientation != TYPEC_ORIENTATION_NONE &&
+		    orientation != phy_drd->pipe3_orientation)
+			phy_drd->phys[EXYNOS5_DRDPHY_PIPE3].phy_cfg->phy_init(phy_drd);
 	}
 
 	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
@@ -2922,6 +2950,9 @@ static const struct exynos5_usbdrd_phy_drvdata gs101_usbd31rd_phy = {
 static const struct of_device_id exynos5_usbdrd_phy_of_match[] = {
 	{
 		.compatible = "google,gs101-usb31drd-phy",
+		.data = &gs101_usbd31rd_phy
+	}, {
+		.compatible = "google,gs201-usb31drd-phy",
 		.data = &gs101_usbd31rd_phy
 	}, {
 		.compatible = "samsung,exynos2200-usb32drd-phy",

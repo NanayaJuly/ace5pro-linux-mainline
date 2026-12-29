@@ -13,6 +13,7 @@
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/soc/qcom/qcom_aoss.h>
 #include <linux/pwrseq/provider.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -33,6 +34,7 @@ struct pwrseq_qcom_wcn_ctx {
 	const struct pwrseq_qcom_wcn_pdata *pdata;
 	struct regulator_bulk_data *regs;
 	struct regulator *vddio;
+	struct regulator *vddipa;	/* optional: the internal power amplifier */
 	struct gpio_desc *bt_gpio;
 	struct gpio_desc *wlan_gpio;
 	struct gpio_desc *xo_clk_gpio;
@@ -78,13 +80,25 @@ static const struct pwrseq_unit_data pwrseq_qcom_wcn_vddio_unit_data = {
 static int pwrseq_qcom_wcn_vregs_enable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+	int ret;
 
-	return regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	ret = regulator_bulk_enable(ctx->pdata->num_vregs, ctx->regs);
+	if (ret || !ctx->vddipa)
+		return ret;
+
+	ret = regulator_enable(ctx->vddipa);
+	if (ret)
+		regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
+
+	return ret;
 }
 
 static int pwrseq_qcom_wcn_vregs_disable(struct pwrseq_device *pwrseq)
 {
 	struct pwrseq_qcom_wcn_ctx *ctx = pwrseq_device_get_drvdata(pwrseq);
+
+	if (ctx->vddipa)
+		regulator_disable(ctx->vddipa);
 
 	return regulator_bulk_disable(ctx->pdata->num_vregs, ctx->regs);
 }
@@ -431,6 +445,22 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7850_of_data = {
 	.targets = pwrseq_qcom_wcn_targets,
 };
 
+static const char *const pwrseq_wcn7860_vregs[] = {
+	"vddio",
+	"vddio1p2",
+	"vddaon",
+	"vdddig",
+	"vddrfa1p2",
+	"vddrfa1p8",
+};
+
+static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn7860_of_data = {
+	.vregs = pwrseq_wcn7860_vregs,
+	.num_vregs = ARRAY_SIZE(pwrseq_wcn7860_vregs),
+	.pwup_delay_ms = 50,
+	.targets = pwrseq_qcom_wcn_targets,
+};
+
 static int pwrseq_qcom_wcn_match_regulator(struct pwrseq_device *pwrseq,
 					   struct device *dev,
 					   const char *name)
@@ -484,6 +514,43 @@ static int pwrseq_qcom_wcn3990_match(struct pwrseq_device *pwrseq,
 	return pwrseq_qcom_wcn_match_regulator(pwrseq, dev, "vdd-1.8-xo-supply");
 }
 
+/*
+ * Hand the WCN's own PMIC rails to the PDC of its RF/baseband subsystem in
+ * the AOSS, as the vendor cnss driver does at probe with the board's
+ * qcom,pdc_init_table: one QMP message per entry of qcom,aoss-pdc-config.
+ */
+static int pwrseq_qcom_wcn_pdc_config(struct device *dev)
+{
+	struct device_node *np = dev->of_node;
+	const char *msg;
+	struct qmp *qmp;
+	int i, n, ret = 0;
+
+	n = of_property_count_strings(np, "qcom,aoss-pdc-config");
+	if (n <= 0)
+		return 0;
+
+	qmp = qmp_get(dev);
+	if (IS_ERR(qmp))
+		return dev_err_probe(dev, PTR_ERR(qmp),
+				     "Failed to get the AOSS QMP\n");
+
+	for (i = 0; i < n; i++) {
+		ret = of_property_read_string_index(np, "qcom,aoss-pdc-config",
+						    i, &msg);
+		if (!ret)
+			ret = qmp_send(qmp, "%s", msg);
+		if (ret) {
+			dev_warn(dev, "Failed to send PDC config %d: %d\n", i, ret);
+			break;
+		}
+	}
+
+	qmp_put(qmp);
+
+	return 0;
+}
+
 static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -520,6 +587,13 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(ctx->vddio), "Failed to get VDDIO\n");
 	}
 
+	ctx->vddipa = devm_regulator_get_optional(dev, "vddipa");
+	if (IS_ERR(ctx->vddipa)) {
+		if (PTR_ERR(ctx->vddipa) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(ctx->vddipa), "Failed to get VDDIPA\n");
+		ctx->vddipa = NULL;
+	}
+
 	ctx->bt_gpio = devm_gpiod_get_optional(dev, "bt-enable", GPIOD_OUT_LOW);
 	if (IS_ERR(ctx->bt_gpio))
 		return dev_err_probe(dev, PTR_ERR(ctx->bt_gpio),
@@ -541,6 +615,10 @@ static int pwrseq_qcom_wcn_probe(struct platform_device *pdev)
 	if (IS_ERR(ctx->clk))
 		return dev_err_probe(dev, PTR_ERR(ctx->clk),
 				     "Failed to get the reference clock\n");
+
+	ret = pwrseq_qcom_wcn_pdc_config(dev);
+	if (ret)
+		return ret;
 
 	memset(&config, 0, sizeof(config));
 
@@ -590,6 +668,10 @@ static const struct of_device_id pwrseq_qcom_wcn_of_match[] = {
 	{
 		.compatible = "qcom,wcn7850-pmu",
 		.data = &pwrseq_wcn7850_of_data,
+	},
+	{
+		.compatible = "qcom,wcn7860-pmu",
+		.data = &pwrseq_wcn7860_of_data,
 	},
 	{
 		.compatible = "qcom,wcn6750-pmu",

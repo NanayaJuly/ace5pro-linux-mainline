@@ -141,6 +141,9 @@
 #define DWC3_GUSB2PHYACC(n)	(0xc280 + ((n) * 0x04))
 
 #define DWC3_GUSB3PIPECTL(n)	(0xc2c0 + ((n) * 0x04))
+/* Converged I/O (USB4 tunneling) control, per SuperSpeed port; DWC31 191A+ */
+#define DWC3_CIOCTRL(n)		(0xcd20 + ((n) * 0x30))
+#define DWC3_CIOCTRL_CIO_EN	BIT(0)
 
 #define DWC3_GTXFIFOSIZ(n)	(0xc300 + ((n) * 0x04))
 #define DWC3_GRXFIFOSIZ(n)	(0xc380 + ((n) * 0x04))
@@ -1003,10 +1006,16 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @core_reset: Reset the whole controller while its core and PHYs are shut
+ *		down. Glues that set it get a fresh controller on the first
+ *		attachment after a host session.
+ * @pre_host_init: Prepare glue before creating a host; return zero or an error
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	int	(*core_reset)(struct dwc3 *dwc);
+	int	(*pre_host_init)(struct dwc3 *dwc);
 };
 
 /**
@@ -1059,6 +1068,9 @@ struct dwc3_glue_ops {
  * @dr_mode: requested mode of operation
  * @current_dr_role: current role of operation when in dual-role mode
  * @desired_dr_role: desired role of operation when in dual-role mode
+ * @role_attached: the last role set came from an attached partner
+ * @host_ran: the controller was a host since its last full reset
+ * @core_down: a full reset failed and left the core shut down
  * @edev: extcon handle
  * @edev_nb: extcon notifier
  * @hsphy_mode: UTMI phy mode, one of following:
@@ -1136,6 +1148,8 @@ struct dwc3_glue_ops {
  * @usb2_gadget_lpm_disable: set to disable usb2 lpm for gadget
  * @needs_full_reinit: set to indicate the core may lose power and need full
  *			initialization during system pm
+ * @xhci_skip_phy_init: set to keep the xHCI from managing the PHYs, which the
+ *			dwc3 core already initializes and powers
  * @disable_scramble_quirk: set if we enable the disable scramble quirk
  * @u2exit_lfps_quirk: set if we enable u2exit lfps quirk
  * @u2ss_inp3_quirk: set if we enable P3 OK for U2/SS Inactive quirk
@@ -1178,6 +1192,7 @@ struct dwc3_glue_ops {
  *	3	- Reserved
  * @dis_metastability_quirk: set to disable metastability quirk.
  * @dis_split_quirk: set to disable split boundary.
+ * @xhci_reset_on_resume: set to reset the xHCI host controller on system resume.
  * @enable_usb2_transceiver_delay: Set to insert a delay before the
  *			assertion of the TxValid signal during a HS Chirp.
  * @sys_wakeup: set if the device may do system wakeup.
@@ -1262,6 +1277,9 @@ struct dwc3 {
 	enum usb_dr_mode	dr_mode;
 	u32			current_dr_role;
 	u32			desired_dr_role;
+	bool			role_attached;
+	bool			host_ran;
+	bool			core_down;
 	struct extcon_dev	*edev;
 	struct notifier_block	edev_nb;
 	enum usb_phy_interface	hsphy_mode;
@@ -1404,6 +1422,7 @@ struct dwc3 {
 	unsigned		usb2_lpm_disable:1;
 	unsigned		usb2_gadget_lpm_disable:1;
 	unsigned		needs_full_reinit:1;
+	unsigned		keep_core_for_tunnel:1;
 
 	unsigned		disable_scramble_quirk:1;
 	unsigned		u2exit_lfps_quirk:1;
@@ -1440,6 +1459,7 @@ struct dwc3 {
 	unsigned		wakeup_configured:1;
 	unsigned		suspended:1;
 	unsigned		susphy_state:1;
+	unsigned		xhci_reset_on_resume:1;
 
 	u16			imod_interval;
 
@@ -1667,6 +1687,14 @@ static inline void dwc3_pre_set_role(struct dwc3 *dwc, enum usb_role role)
 {
 	if (dwc->glue_ops && dwc->glue_ops->pre_set_role)
 		dwc->glue_ops->pre_set_role(dwc, role);
+}
+
+static inline int dwc3_pre_host_init(struct dwc3 *dwc)
+{
+	if (dwc->glue_ops && dwc->glue_ops->pre_host_init)
+		return dwc->glue_ops->pre_host_init(dwc);
+
+	return 0;
 }
 
 static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
