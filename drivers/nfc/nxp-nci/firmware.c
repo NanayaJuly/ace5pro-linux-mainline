@@ -31,6 +31,7 @@
 #define NXP_NCI_FW_CMD_GET_DIE_ID	0xF4
 
 #define NXP_NCI_FW_CHUNK_FLAG	0x0400
+#define NXP_NCI_FW_CHUNK_FLAG_SN220	0x2000
 
 #define NXP_NCI_FW_RESULT_OK				0x00
 #define NXP_NCI_FW_RESULT_INVALID_ADDR			0x01
@@ -102,7 +103,8 @@ static int nxp_nci_fw_send_chunk(struct nxp_nci_info *info)
 	remaining_len = fw_info->frame_size - fw_info->written;
 
 	if (remaining_len > chunk_len) {
-		header = NXP_NCI_FW_CHUNK_FLAG;
+		header = info->max_payload > 0xff ?
+			 NXP_NCI_FW_CHUNK_FLAG_SN220 : NXP_NCI_FW_CHUNK_FLAG;
 	} else {
 		chunk_len = remaining_len;
 		header = 0x0000;

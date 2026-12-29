@@ -29,7 +29,12 @@
 
 #define NXP_NCI_I2C_DRIVER_NAME	"nxp-nci_i2c"
 
-#define NXP_NCI_I2C_MAX_PAYLOAD	32
+/*
+ * SN220/SN100 I2C firmware frames use a 0x22a-byte fragment buffer; older
+ * PN544 parts used 32 bytes. The larger value matches the stock NXP HAL
+ * (PH_TMLNFC_FRGMENT_SIZE_SNXXX = 0x22a).
+ */
+#define NXP_NCI_I2C_MAX_PAYLOAD	0x22a
 
 struct nxp_nci_i2c_phy {
 	struct i2c_client *i2c_dev;
