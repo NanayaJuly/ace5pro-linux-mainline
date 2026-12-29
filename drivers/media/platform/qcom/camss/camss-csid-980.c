@@ -11,10 +11,29 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include "camss.h"
 #include "camss-csid.h"
 #include "camss-csid-gen3.h"
+
+static int rdi_vc;
+module_param(rdi_vc, int, 0644);
+MODULE_PARM_DESC(rdi_vc, "CSI virtual channel captured by RDI paths (debug)");
+static int rdi_dt_id = -1;
+module_param(rdi_dt_id, int, 0644);
+MODULE_PARM_DESC(rdi_dt_id, "RDI DT_ID override (-1 = derive from VC, debug)");
+static int rdi_vc1 = -1;
+module_param(rdi_vc1, int, 0644);
+MODULE_PARM_DESC(rdi_vc1, "CSI virtual channel for RDI1 (-1 = same as rdi_vc, debug)");
+/*
+ * The hummer IMX906 sends its 2PD phase stream (4096x768) on RDI1 with the
+ * user-defined 0x30 data type in normal preview mode. Default to it; pass
+ * rdi1_dt=-1 on the command line to use the subdev format's data type.
+ */
+static int rdi1_dt = 0x30;
+module_param(rdi1_dt, int, 0644);
+MODULE_PARM_DESC(rdi1_dt, "CSI data type for RDI1 (-1 = from format)");
 
 /* Reset and Command Registers */
 #define CSID_RST_CFG				0xC
@@ -68,6 +87,7 @@
 #define		CSI2_RX_CFG0_PHY_SEL_BASE_IDX		1
 #define		CSI2_RX_CFG0_DL0_INPUT_SEL		4
 #define		CSI2_RX_CFG0_PHY_NUM_SEL		20
+#define		CSI2_RX_CFG0_PHY_TYPE_SEL		24
 #define		CSI2_RX_CFG0_TPG_MUX_EN			BIT(27)
 #define		CSI2_RX_CFG0_TPG_MUX_SEL		GENMASK(29, 28)
 #define CSID_CSI2_RX_CFG1			(csid_is_lite(csid) ? 0x204 : 0x404)
@@ -190,6 +210,7 @@ static void __csid_configure_rx(struct csid_device *csid,
 
 	val = (phy->lane_cnt - 1) << CSI2_RX_CFG0_NUM_ACTIVE_LANES;
 	val |= phy->lane_assign << CSI2_RX_CFG0_DL0_INPUT_SEL;
+	val |= phy->phy_sel << CSI2_RX_CFG0_PHY_TYPE_SEL;
 
 	if (camss->tpg && csid->tpg_linked &&
 	    camss->tpg[phy->csiphy_id].testgen.mode != TPG_PAYLOAD_MODE_DISABLED) {
@@ -270,7 +291,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	 *
 	 * CID   : VC 3:0 << 2 | DT_ID 1:0
 	 */
-	u8 dt_id = vc & 0x03;
+	u8 dt_id = rdi_dt_id >= 0 ? rdi_dt_id : (vc & 0x03);
 	u32 rdi_cfg0_offset = CSID_RDI_CFG0(port);
 	u32 rdi_cfg1_offset = CSID_RDI_CFG1(port);
 	u32 rdi_ctrl_offset = CSID_RDI_CTRL(port);
@@ -282,7 +303,7 @@ static void __csid_configure_rdi_stream(struct csid_device *csid, u8 enable, u8 
 	/* note: for non-RDI path, this should be format->decode_format */
 	val |= DECODE_FORMAT_PAYLOAD_ONLY << RDI_CFG0_DECODE_FORMAT;
 	val |= vc << RDI_CFG0_VC;
-	val |= format->data_type << RDI_CFG0_DT;
+	val |= ((port == 1 && rdi1_dt >= 0) ? rdi1_dt : format->data_type) << RDI_CFG0_DT;
 	val |= dt_id << RDI_CFG0_DT_ID;
 	writel(val, csid->base + rdi_cfg0_offset);
 
@@ -312,8 +333,10 @@ static void csid_configure_stream(struct csid_device *csid, u8 enable)
 
 	for (i = 0; i < MSM_CSID_MAX_SRC_STREAMS_980; i++) {
 		if (csid->phy.en_vc & BIT(i)) {
-			__csid_configure_rdi_stream(csid, enable, i, 0);
-			__csid_configure_rx_vc(csid, 0);
+			int vc = (i == 1 && rdi_vc1 >= 0) ? rdi_vc1 : rdi_vc;
+
+			__csid_configure_rdi_stream(csid, enable, i, vc);
+			__csid_configure_rx_vc(csid, vc);
 
 			for (k = 0; k < CAMSS_INIT_BUF_COUNT; k++) {
 				__csid_aup_update(csid, i);

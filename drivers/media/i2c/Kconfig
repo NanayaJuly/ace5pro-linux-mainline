@@ -647,6 +647,16 @@ config VIDEO_OV02E10
 	  To compile this driver as a module, choose M here: the
 	  module will be called ov02e10.
 
+config VIDEO_OV02B10
+	tristate "OmniVision OV02B10 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the OmniVision
+	  OV02B10 2MP camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ov02b10.
+
 config VIDEO_OV02C10
 	tristate "OmniVision OV02C10 sensor support"
 	select V4L2_CCI_I2C
@@ -2218,3 +2228,12 @@ source "drivers/media/i2c/maxim-serdes/Kconfig"
 endmenu
 
 endif # VIDEO_DEV
+
+config VIDEO_DW9784
+	tristate "Dongwoon DW9784/DW9828 OIS controller"
+	depends on I2C
+	select V4L2_CCI_I2C
+	help
+	  Power, initialize and expose mode/status for the Dongwoon DW9784 /
+	  DW9828 optical image stabilisation controller used on the OnePlus
+	  Ace 5 Pro main camera.
