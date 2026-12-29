@@ -167,11 +167,35 @@ static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
 	return conn_id < 0 ? -EPROTO : conn_id;
 }
 
+static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	int r;
+
+	reinit_completion(&info->se_mode_set_done);
+	r = nci_nfcee_mode_set(ndev, se_idx, mode);
+	if (r)
+		return r;
+
+	/* NCI 2.0 completes NFCEE_MODE_SET with a notification. */
+	if (!wait_for_completion_timeout(&info->se_mode_set_done,
+					 msecs_to_jiffies(1000))) {
+		nfc_err(&ndev->nfc_dev->dev, "NFCEE %u mode set timeout\n",
+			se_idx);
+		return -ETIMEDOUT;
+	}
+
+	if (info->se_mode_status != NCI_STATUS_OK)
+		return -EPROTO;
+
+	return 0;
+}
+
 static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 {
 	int r;
 
-	r = nci_nfcee_mode_set(ndev, se_idx, NCI_NFCEE_ENABLE);
+	r = nxp_nci_mode_set(ndev, se_idx, NCI_NFCEE_ENABLE);
 	if (r)
 		return r;
 
@@ -180,7 +204,7 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 
 static int nxp_nci_disable_se(struct nci_dev *ndev, u32 se_idx)
 {
-	return nci_nfcee_mode_set(ndev, se_idx, NCI_NFCEE_DISABLE);
+	return nxp_nci_mode_set(ndev, se_idx, NCI_NFCEE_DISABLE);
 }
 
 static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
@@ -364,6 +388,18 @@ error:
 	return r;
 }
 
+static int nxp_nci_nfcee_mode_set_ntf(struct nci_dev *ndev,
+				      struct sk_buff *skb)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+
+	info->se_mode_status = skb->len ? skb->data[0] : NCI_STATUS_FAILED;
+	pr_debug("NFCEE mode set ntf status 0x%x\n", info->se_mode_status);
+	complete(&info->se_mode_set_done);
+
+	return 0;
+}
+
 static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
 		.opcode = NXP_NCI_RF_PLL_UNLOCKED_NTF,
@@ -376,6 +412,10 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
 		.opcode = NCI_OP_NFCEE_DISCOVER_NTF,
 		.ntf = nxp_nci_nfcee_discover_ntf,
+	},
+	{
+		.opcode = nci_opcode_pack(NCI_GID_NFCEE_MGMT, 0x01),
+		.ntf = nxp_nci_nfcee_mode_set_ntf,
 	},
 };
 
@@ -411,6 +451,7 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 	info->max_payload = max_payload;
 	INIT_WORK(&info->fw_info.work, nxp_nci_fw_work);
 	init_completion(&info->fw_info.cmd_completion);
+	init_completion(&info->se_mode_set_done);
 	mutex_init(&info->info_lock);
 
 	if (info->phy_ops->set_mode) {

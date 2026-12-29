@@ -65,6 +65,8 @@ struct nxp_nci_info {
 
 	/* NXP NFCEE IDs: eSE is 0x01, UICC is 0x02 (SN220 platform). */
 	u8 se_present;
+	u8 se_mode_status;
+	struct completion se_mode_set_done;
 	se_io_cb_t se_cb;
 	void *se_cb_context;
 };
