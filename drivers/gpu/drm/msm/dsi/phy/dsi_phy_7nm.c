@@ -53,6 +53,8 @@
 #define DSI_PHY_7NM_QUIRK_V5_2		BIT(4)
 /* Hardware is V7.2 */
 #define DSI_PHY_7NM_QUIRK_V7_2		BIT(5)
+/* PHY 4.3.2 (SM8475): 4.3 on 4nm, with its own regulator control */
+#define DSI_PHY_7NM_QUIRK_V4_3_2	BIT(6)
 
 struct dsi_pll_config {
 	bool enable_ssc;
@@ -77,6 +79,9 @@ struct pll_7nm_cached_state {
 	u8 pll_mux;
 };
 
+/* TIMING_CTRL_0 to TIMING_CTRL_13 */
+#define DSI_7NM_PHY_NUM_TIMINGS	14
+
 struct dsi_pll_7nm {
 	struct clk_hw clk_hw;
 
@@ -98,6 +103,23 @@ struct dsi_pll_7nm {
 	int pll_enable_cnt;
 
 	struct pll_7nm_cached_state cached_state;
+
+	/*
+	 * Until the DSI host enables the PHY, the PLL stays as the bootloader
+	 * left it, with its splash on the panel. The clock framework prepares
+	 * and unprepares the PLL before that, when the display clocks
+	 * (CLK_OPS_PARENT_ENABLE) are reparented onto it or found unused: run
+	 * unconfigured, it turned the panel white until the host took over.
+	 */
+	bool handover;
+
+	/*
+	 * The lane timings of the PHY when the host took over the stream of
+	 * the bootloader, and the bit rate they ran at: the board's own
+	 * tuning for its panel, which the calculation does not reproduce.
+	 */
+	u32 boot_timing[DSI_7NM_PHY_NUM_TIMINGS];
+	unsigned long boot_bitclk_rate;
 
 	struct dsi_pll_7nm *slave;
 };
@@ -427,6 +449,14 @@ static void dsi_pll_enable_pll_bias(struct dsi_pll_7nm *pll)
 
 	spin_lock_irqsave(&pll->pll_enable_lock, flags);
 	if (pll->pll_enable_cnt++) {
+		/*
+		 * On a bonded pair the slave PHY sets pll_enable_cnt = 1 in
+		 * dsi_7nm_phy_enable() without writing PLL_SYSTEM_MUXES, so
+		 * keep the slave muxes programmed when biased via the master.
+		 */
+		if (pll->phy->usecase == MSM_DSI_PHY_SLAVE)
+			writel(0xc0, pll->phy->pll_base +
+			       REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 		spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
 		WARN_ON(pll->pll_enable_cnt == INT_MAX);
 		return;
@@ -496,6 +526,9 @@ static int dsi_pll_7nm_vco_prepare(struct clk_hw *hw)
 	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
 	int rc;
 
+	if (pll_7nm->handover)
+		return 0;
+
 	dsi_pll_enable_pll_bias(pll_7nm);
 	if (pll_7nm->slave)
 		dsi_pll_enable_pll_bias(pll_7nm->slave);
@@ -545,10 +578,8 @@ static void dsi_pll_disable_sub(struct dsi_pll_7nm *pll)
 	dsi_pll_disable_pll_bias(pll);
 }
 
-static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
+static void dsi_pll_7nm_stop(struct dsi_pll_7nm *pll_7nm)
 {
-	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
-
 	/*
 	 * To avoid any stray glitches while abruptly powering down the PLL
 	 * make sure to gate the clock using the clock enable bit before
@@ -564,6 +595,15 @@ static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
 	/* flush, ensure all register writes are done */
 	wmb();
 	pll_7nm->phy->pll_on = false;
+}
+
+static void dsi_pll_7nm_vco_unprepare(struct clk_hw *hw)
+{
+	struct dsi_pll_7nm *pll_7nm = to_pll_7nm(hw);
+
+	if (pll_7nm->handover)
+		return;
+	dsi_pll_7nm_stop(pll_7nm);
 }
 
 static unsigned long dsi_pll_7nm_vco_recalc_rate(struct clk_hw *hw,
@@ -765,11 +805,16 @@ static int pll_7nm_register(struct dsi_pll_7nm *pll_7nm, struct clk_hw **provide
 
 	snprintf(clk_name, sizeof(clk_name), "dsi%d_pll_bit_clk", pll_7nm->phy->id);
 
-	/* BIT CLK: DIV_CTRL_3_0 */
+	/*
+	 * BIT CLK: DIV_CTRL_3_0. The field reads 0 until the PLL is first
+	 * programmed, as when the bootloader left the display off: 0 counts as
+	 * no division, as the vendor driver registers it.
+	 */
 	pll_bit = devm_clk_hw_register_divider_parent_hw(dev, clk_name,
 			pll_out_div, CLK_SET_RATE_PARENT,
 			pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0,
-			0, 4, CLK_DIVIDER_ONE_BASED, &pll_7nm->postdiv_lock);
+			0, 4, CLK_DIVIDER_ONE_BASED | CLK_DIVIDER_ALLOW_ZERO,
+			&pll_7nm->postdiv_lock);
 	if (IS_ERR(pll_bit)) {
 		ret = PTR_ERR(pll_bit);
 		goto fail;
@@ -838,11 +883,12 @@ static int pll_7nm_register(struct dsi_pll_7nm *pll_7nm, struct clk_hw **provide
 
 	snprintf(clk_name, sizeof(clk_name), "dsi%d_phy_pll_out_dsiclk", pll_7nm->phy->id);
 
-	/* PIX CLK DIV : DIV_CTRL_7_4*/
+	/* PIX CLK DIV : DIV_CTRL_7_4, 0 until programmed as the bit clock's */
 	hw = devm_clk_hw_register_divider_parent_hw(dev, clk_name,
 			phy_pll_out_dsi_parent, 0,
 			pll_7nm->phy->base + REG_DSI_7nm_PHY_CMN_CLK_CFG0,
-			4, 4, CLK_DIVIDER_ONE_BASED, &pll_7nm->postdiv_lock);
+			4, 4, CLK_DIVIDER_ONE_BASED | CLK_DIVIDER_ALLOW_ZERO,
+			&pll_7nm->postdiv_lock);
 	if (IS_ERR(hw)) {
 		ret = PTR_ERR(hw);
 		goto fail;
@@ -877,6 +923,7 @@ static int dsi_pll_7nm_init(struct msm_dsi_phy *phy)
 
 	pll_7nm->phy = phy;
 	phy->pll_data = pll_7nm;
+	pll_7nm->handover = true;
 
 	ret = pll_7nm_register(pll_7nm, phy->provided_clocks->hws);
 	if (ret) {
@@ -957,6 +1004,104 @@ static void dsi_phy_hw_v4_0_lane_settings(struct msm_dsi_phy *phy)
 	}
 }
 
+static void dsi_pll_7nm_take_bias(struct dsi_pll_7nm *pll, int cnt)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&pll->pll_enable_lock, flags);
+	pll->pll_enable_cnt += cnt;
+	spin_unlock_irqrestore(&pll->pll_enable_lock, flags);
+}
+
+/*
+ * A PHY left running by the bootloader becomes an enabled one without a
+ * register written: the users of the PLL bias are counted as an enable and
+ * the prepare of a running PLL would have counted them, so that the next
+ * unprepare and disable switch it off as after any enable.
+ */
+static void dsi_7nm_phy_take_over(struct msm_dsi_phy *phy)
+{
+	struct dsi_pll_7nm *pll = phy->pll_data;
+
+	pll->handover = false;
+
+	/* The PHY itself. */
+	dsi_pll_7nm_take_bias(pll, 1);
+	if (phy->usecase == MSM_DSI_PHY_SLAVE)
+		return;
+
+	/* Its PLL, running, for itself and for the PHY it clocks. */
+	dsi_pll_7nm_take_bias(pll, 1);
+	if (phy->usecase == MSM_DSI_PHY_MASTER) {
+		pll->slave = pll_7nm_list[(phy->id + 1) % DSI_MAX];
+		dsi_pll_7nm_take_bias(pll->slave, 1);
+	}
+	phy->pll_on = true;
+	/* Nothing was reset: the PLL holds its state, there is none to restore. */
+	phy->state_saved = false;
+}
+
+/*
+ * The lane timings of the bootloader are those of the board's panel
+ * description, set for the receivers and the blanking of that panel. The
+ * calculation gives other ones: on the OnePlus Pad 3 a 53 ns T_LPX, near
+ * the 50 ns minimum, for the 70 ns of the panel description, and longer
+ * exits from high speed. They are kept for the next enables at the same
+ * bit rate.
+ */
+static void dsi_7nm_phy_save_boot_timing(struct msm_dsi_phy *phy,
+					 struct msm_dsi_phy_clk_request *clk_req)
+{
+	struct dsi_pll_7nm *pll = phy->pll_data;
+	int i;
+
+	if (phy->cphy_mode)
+		return;
+
+	for (i = 0; i < DSI_7NM_PHY_NUM_TIMINGS; i++)
+		pll->boot_timing[i] = readl(phy->base +
+					    REG_DSI_7nm_PHY_CMN_TIMING_CTRL_0 + 4 * i);
+
+	/* Timings never set, with a zero T_LPX, are no tuning to keep. */
+	if (!pll->boot_timing[8])
+		return;
+
+	pll->boot_bitclk_rate = clk_req->bitclk_rate;
+}
+
+static void dsi_7nm_phy_load_boot_timing(struct msm_dsi_phy *phy,
+					 struct msm_dsi_phy_clk_request *clk_req)
+{
+	struct msm_dsi_dphy_timing *timing = &phy->timing;
+	struct dsi_pll_7nm *pll = phy->pll_data;
+	const u32 *t;
+
+	/*
+	 * Both PHYs of a bonded pair drive the one panel: a slave whose own
+	 * timings were not read takes those of its master.
+	 */
+	if (!pll->boot_bitclk_rate && phy->usecase == MSM_DSI_PHY_SLAVE &&
+	    pll_7nm_list[(phy->id + 1) % DSI_MAX])
+		pll = pll_7nm_list[(phy->id + 1) % DSI_MAX];
+	t = pll->boot_timing;
+
+	if (phy->cphy_mode || !pll->boot_bitclk_rate ||
+	    abs_diff(clk_req->bitclk_rate, pll->boot_bitclk_rate) >
+	    pll->boot_bitclk_rate / 256)
+		return;
+
+	timing->clk_zero = t[1];
+	timing->clk_prepare = t[2];
+	timing->clk_trail = t[3];
+	timing->hs_exit = t[4];
+	timing->hs_zero = t[5];
+	timing->hs_prepare = t[6];
+	timing->hs_trail = t[7];
+	timing->hs_rqst = t[8];
+	timing->shared_timings.clk_pre = t[12];
+	timing->shared_timings.clk_post = t[13];
+}
+
 static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 			      struct msm_dsi_phy_clk_request *clk_req)
 {
@@ -985,6 +1130,32 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 		DRM_DEV_ERROR(&phy->pdev->dev,
 			      "%s: PHY timing calculation failed\n", __func__);
 		return -EINVAL;
+	}
+	dsi_7nm_phy_load_boot_timing(phy, clk_req);
+
+	/*
+	 * The host takes over the video stream the bootloader started: the PHY
+	 * and its PLL carry it and stay as they run.
+	 */
+	if (pll->handover && clk_req->boot_stream) {
+		dsi_7nm_phy_save_boot_timing(phy, clk_req);
+		dsi_7nm_phy_take_over(phy);
+		return 0;
+	}
+
+	/*
+	 * The splash ends here: the PHY is configured with the PLL off. The
+	 * bootloader's PLL was never counted as prepared: it is counted for
+	 * itself and the PHY it clocks, so that stopping it shuts it down.
+	 */
+	if (pll->handover) {
+		pll->handover = false;
+		if (dsi_phy_hw_v4_0_is_pll_on(phy)) {
+			dsi_pll_7nm_take_bias(pll, 1);
+			if (pll->slave)
+				dsi_pll_7nm_take_bias(pll->slave, 1);
+			dsi_pll_7nm_stop(pll);
+		}
 	}
 
 	if (dsi_phy_hw_v4_0_is_pll_on(phy))
@@ -1060,6 +1231,10 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 			glbl_rescode_top_ctrl = less_than_1500_mhz ? 0x3d :  0x01;
 			glbl_rescode_bot_ctrl = less_than_1500_mhz ? 0x38 :  0x39;
 		}
+		if (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V4_3_2) {
+			vreg_ctrl_0 = phy->cphy_mode ? 0x45 : 0x44;
+			vreg_ctrl_1 = phy->cphy_mode ? 0x41 : 0x19;
+		}
 	} else if (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V4_2) {
 		if (phy->cphy_mode) {
 			glbl_rescode_top_ctrl = less_than_1500_mhz ? 0x3d :  0x01;
@@ -1107,6 +1282,7 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 	/* program CMN_CTRL_4 for minor_ver 2 chipsets*/
 	if ((phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V5_2) ||
 	    (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V7_2) ||
+	    (phy->cfg->quirks & DSI_PHY_7NM_QUIRK_V4_3_2) ||
 	    (readl(base + REG_DSI_7nm_PHY_CMN_REVISION_ID0) & (0xf0)) == 0x20)
 		writel(0x04, base + REG_DSI_7nm_PHY_CMN_CTRL_4);
 
@@ -1138,6 +1314,13 @@ static int dsi_7nm_phy_enable(struct msm_dsi_phy *phy,
 
 	/* Remove power down from all blocks */
 	writel(0x7f, base + REG_DSI_7nm_PHY_CMN_CTRL_0);
+
+	/*
+	 * Program the slave PLL's system muxes once power down is cleared;
+	 * leave the master PLL untouched so its VCO configuration stays clean.
+	 */
+	if (phy->usecase == MSM_DSI_PHY_SLAVE)
+		writel(0xc0, phy->pll_base + REG_DSI_7nm_PHY_PLL_SYSTEM_MUXES);
 
 	writel(lane_ctrl0, base + REG_DSI_7nm_PHY_CMN_LANE_CTRL0);
 
@@ -1402,6 +1585,29 @@ const struct msm_dsi_phy_cfg dsi_phy_5nm_8450_cfgs = {
 	.io_start = { 0xae94400, 0xae96400 },
 	.num_dsi_phy = 2,
 	.quirks = DSI_PHY_7NM_QUIRK_V4_3,
+};
+
+const struct msm_dsi_phy_cfg dsi_phy_4nm_8475_cfgs = {
+	.has_phy_lane = true,
+	.regulator_data = dsi_phy_7nm_97800uA_regulators,
+	.num_regulators = ARRAY_SIZE(dsi_phy_7nm_97800uA_regulators),
+	.ops = {
+		.enable = dsi_7nm_phy_enable,
+		.disable = dsi_7nm_phy_disable,
+		.pll_init = dsi_pll_7nm_init,
+		.save_pll_state = dsi_7nm_pll_save_state,
+		.restore_pll_state = dsi_7nm_pll_restore_state,
+		.set_continuous_clock = dsi_7nm_set_continuous_clock,
+	},
+	.min_pll_rate = 600000000UL,
+#ifdef CONFIG_64BIT
+	.max_pll_rate = 5000000000UL,
+#else
+	.max_pll_rate = ULONG_MAX,
+#endif
+	.io_start = { 0xae94400, 0xae96400 },
+	.num_dsi_phy = 2,
+	.quirks = DSI_PHY_7NM_QUIRK_V4_3 | DSI_PHY_7NM_QUIRK_V4_3_2,
 };
 
 const struct msm_dsi_phy_cfg dsi_phy_5nm_8775p_cfgs = {

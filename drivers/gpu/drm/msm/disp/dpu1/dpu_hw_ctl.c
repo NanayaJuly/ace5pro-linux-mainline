@@ -403,6 +403,9 @@ static void dpu_hw_ctl_update_pending_flush_dspp_sub_blocks(
 	case DPU_DSPP_GC:
 		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(5);
 		break;
+	case DPU_DSPP_LTM:
+		ctx->pending_dspp_flush_mask[dspp - DSPP_0] |= BIT(7);
+		break;
 	default:
 		return;
 	}
@@ -568,6 +571,11 @@ exit:
 }
 
 
+static u32 dpu_hw_ctl_get_active_dsc(struct dpu_hw_ctl *ctx)
+{
+	return DPU_REG_READ(&ctx->hw, CTL_DSC_ACTIVE);
+}
+
 static void dpu_hw_ctl_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 		struct dpu_hw_intf_cfg *cfg)
 {
@@ -594,6 +602,9 @@ static void dpu_hw_ctl_intf_cfg_v1(struct dpu_hw_ctl *ctx,
 	cwb_active = DPU_REG_READ(c, CTL_CWB_ACTIVE);
 	dsc_active = DPU_REG_READ(c, CTL_DSC_ACTIVE);
 	merge_3d_active = DPU_REG_READ(c, CTL_MERGE_3D_ACTIVE);
+
+	if (cfg->boot_stream)
+		dsc_active = 0;
 
 	if (cfg->intf)
 		intf_active |= BIT(cfg->intf - INTF_0);
@@ -787,6 +798,18 @@ static void dpu_hw_ctl_set_active_lms(struct dpu_hw_ctl *ctx,
 }
 
 /**
+ * dpu_hw_ctl_boot_active() - Whether the bootloader left a control path at work:
+ * driving an interface, and out of reset.
+ * @cfg:  ctl_path catalog entry
+ * @addr: mapped register io address of MDP
+ */
+bool dpu_hw_ctl_boot_active(const struct dpu_ctl_cfg *cfg, void __iomem *addr)
+{
+	return readl_relaxed(addr + cfg->base + CTL_INTF_ACTIVE) &&
+	       !(readl_relaxed(addr + cfg->base + CTL_SW_RESET) & BIT(0));
+}
+
+/**
  * dpu_hw_ctl_init() - Initializes the ctl_path hw driver object.
  * Should be called before accessing any ctl_path register.
  * @dev:  Corresponding device for devres management
@@ -817,6 +840,7 @@ struct dpu_hw_ctl *dpu_hw_ctl_init(struct drm_device *dev,
 
 	if (mdss_ver->core_major_ver >= 5) {
 		c->ops.trigger_flush = dpu_hw_ctl_trigger_flush_v1;
+		c->ops.get_active_dsc = dpu_hw_ctl_get_active_dsc;
 		c->ops.setup_intf_cfg = dpu_hw_ctl_intf_cfg_v1;
 		c->ops.reset_intf_cfg = dpu_hw_ctl_reset_intf_cfg_v1;
 		c->ops.update_pending_flush_intf =

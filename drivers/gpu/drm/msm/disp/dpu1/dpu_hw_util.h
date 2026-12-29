@@ -28,8 +28,11 @@
 #define CALCULATE_WD_LOAD_VALUE(fps) \
 	((uint32_t)((MS_TICKS_IN_SEC * XO_CLK_RATE)/(MDP_TICK_COUNT * fps)))
 
-extern const struct dpu_csc_cfg dpu_csc_YUV2RGB_601L;
-extern const struct dpu_csc_cfg dpu_csc10_YUV2RGB_601L;
+enum drm_color_encoding;
+enum drm_color_range;
+
+const struct dpu_csc_cfg *dpu_csc_yuv2rgb(enum drm_color_encoding encoding,
+					  enum drm_color_range range, bool csc10);
 extern const struct dpu_csc_cfg dpu_csc10_rgb2yuv_601l;
 
 /*
@@ -63,6 +66,7 @@ struct dpu_hw_blk {
  * @ thr_high:      low threshold
  * @ thr_high:      high threshold
  * @ prec_shift:    precision shift
+ * @ blend:         blend of the enhanced and the scaled pixels
  * @ adjust_a:      A-coefficients for mapping curve
  * @ adjust_b:      B-coefficients for mapping curve
  * @ adjust_c:      C-coefficients for mapping curve
@@ -78,6 +82,7 @@ struct dpu_hw_scaler3_de_cfg {
 	uint16_t thr_low;
 	uint16_t thr_high;
 	uint16_t prec_shift;
+	uint16_t blend;
 	int16_t adjust_a[DPU_MAX_DE_CURVES];
 	int16_t adjust_b[DPU_MAX_DE_CURVES];
 	int16_t adjust_c[DPU_MAX_DE_CURVES];

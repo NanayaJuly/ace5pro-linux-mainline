@@ -61,6 +61,8 @@ struct dpu_hw_intf_cmd_mode_cfg {
  *  Assumption is these functions will be called after clocks are enabled
  * @setup_timing_gen : programs the timing engine
  * @setup_prg_fetch  : enables/disables the programmable fetch logic
+ * @get_prg_fetch    : reads the programmable fetch the engine runs with,
+ *                     and its line length and frame length in pixels
  * @enable_timing: enable/disable timing engine
  * @get_status: returns if timing engine is enabled or not
  * @get_line_count: reads current vertical line counter
@@ -84,6 +86,10 @@ struct dpu_hw_intf_ops {
 
 	void (*setup_prg_fetch)(struct dpu_hw_intf *intf,
 			const struct dpu_hw_intf_prog_fetch *fetch);
+
+	void (*get_prg_fetch)(struct dpu_hw_intf *intf,
+			struct dpu_hw_intf_prog_fetch *fetch,
+			u32 *hsync_period, u32 *vsync_period);
 
 	void (*enable_timing)(struct dpu_hw_intf *intf,
 			u8 enable);
@@ -112,6 +118,13 @@ struct dpu_hw_intf_ops {
 
 	void (*program_intf_cmd_cfg)(struct dpu_hw_intf *intf,
 				     struct dpu_hw_intf_cmd_mode_cfg *cmd_mode_cfg);
+
+	void (*setup_avr)(struct dpu_hw_intf *intf,
+			  const struct dpu_hw_intf_timing_params *p,
+			  u32 default_fps, u32 min_fps);
+	void (*avr_ctrl)(struct dpu_hw_intf *intf, bool enable,
+			 u32 step_lines);
+	void (*avr_trigger)(struct dpu_hw_intf *intf);
 };
 
 struct dpu_hw_intf {
@@ -126,6 +139,8 @@ struct dpu_hw_intf {
 	/* ops */
 	struct dpu_hw_intf_ops ops;
 };
+
+bool dpu_hw_intf_boot_running(const struct dpu_intf_cfg *cfg, void __iomem *addr);
 
 struct dpu_hw_intf *dpu_hw_intf_init(struct drm_device *dev,
 				     const struct dpu_intf_cfg *cfg,

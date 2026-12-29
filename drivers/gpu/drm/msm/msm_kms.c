@@ -6,6 +6,7 @@
  */
 
 #include <linux/aperture.h>
+#include <linux/iommu.h>
 #include <linux/kthread.h>
 #include <linux/sched/mm.h>
 #include <uapi/linux/sched/types.h>
@@ -177,6 +178,26 @@ static int msm_kms_fault_handler(void *arg, unsigned long iova, int flags, void 
 	return -ENOSYS;
 }
 
+/*
+ * Where the display's address space ends: below what the firmware has the
+ * display read at its own address, the memory the bootloader's picture is
+ * scanned out of. That stays mapped there, and nothing else may be.
+ */
+static u64 msm_kms_vm_end(struct device *iommu_dev)
+{
+	struct iommu_resv_region *region;
+	u64 end = 0x100000000;
+	LIST_HEAD(regions);
+
+	iommu_get_resv_regions(iommu_dev, &regions);
+	list_for_each_entry(region, &regions, list)
+		if (region->type == IOMMU_RESV_DIRECT)
+			end = min_t(u64, end, region->start);
+	iommu_put_resv_regions(iommu_dev, &regions);
+
+	return end;
+}
+
 struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_dev)
 {
 	struct drm_gpuvm *vm;
@@ -204,7 +225,7 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 		return ERR_CAST(mmu);
 
 	vm = msm_gem_vm_create(dev, mmu, "mdp_kms",
-			       0x1000, 0x100000000 - 0x1000, true);
+			       0x1000, msm_kms_vm_end(iommu_dev) - 0x1000, true);
 	if (IS_ERR(vm)) {
 		dev_err(mdp_dev, "vm create, error %pe\n", vm);
 		mmu->funcs->destroy(mmu);
@@ -218,17 +239,16 @@ struct drm_gpuvm *msm_kms_init_vm(struct drm_device *dev, struct device *mdss_de
 
 void msm_drm_kms_unregister(struct device *dev)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv->dev;
 
+	pm_vt_switch_unregister(dev);
 	drm_atomic_helper_shutdown(ddev);
 }
 
 void msm_drm_kms_uninit(struct device *dev)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv->dev;
 	struct msm_kms *kms = priv->kms;
 	int i;
@@ -260,18 +280,40 @@ void msm_drm_kms_uninit(struct device *dev)
 		kms->funcs->destroy(kms);
 }
 
-int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
+/* The boot framebuffer goes and the display starts over. */
+static int msm_kms_restart_display(struct device *dev, const struct drm_driver *drv)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(dev);
-	struct drm_device *ddev = priv->dev;
-	struct msm_kms *kms = priv->kms;
-	struct drm_crtc *crtc;
 	int ret;
 
 	/* the fw fb could be anywhere in memory */
 	ret = aperture_remove_all_conflicting_devices(drv->name);
 	if (ret)
 		return ret;
+
+	msm_mdss_takeover(dev);
+
+	return 0;
+}
+
+int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
+{
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
+	struct drm_device *ddev = priv->dev;
+	struct msm_kms *kms = priv->kms;
+	struct drm_crtc *crtc;
+	/*
+	 * A display handed over as the bootloader runs it is not restarted:
+	 * its boot framebuffer stays, with the clocks and the power it holds,
+	 * until the display controller is up and holds its own.
+	 */
+	bool running = msm_mdss_boot_display(dev);
+	int ret;
+
+	if (!running) {
+		ret = msm_kms_restart_display(dev, drv);
+		if (ret)
+			return ret;
+	}
 
 	ret = msm_disp_snapshot_init(ddev);
 	if (ret) {
@@ -285,6 +327,14 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 		goto err_msm_uninit;
 	}
 
+	/* Handed over, but not running: it starts over as any other. */
+	if (running && !(kms->funcs->take_over && kms->funcs->take_over(kms))) {
+		running = false;
+		ret = msm_kms_restart_display(dev, drv);
+		if (ret)
+			goto err_msm_uninit;
+	}
+
 	/* Enable normalization of plane zpos */
 	ddev->mode_config.normalize_zpos = true;
 
@@ -296,6 +346,12 @@ int msm_drm_kms_init(struct device *dev, const struct drm_driver *drv)
 	if (ret) {
 		DRM_DEV_ERROR(dev, "kms hw init failed: %d\n", ret);
 		goto err_msm_uninit;
+	}
+
+	if (running) {
+		ret = aperture_remove_all_conflicting_devices(drv->name);
+		if (ret)
+			goto err_msm_uninit;
 	}
 
 	drm_helper_move_panel_connectors_to_head(ddev);
@@ -341,7 +397,7 @@ err_msm_uninit:
 
 int msm_kms_pm_prepare(struct device *dev)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(dev);
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
 	if (!priv || !priv->kms)
@@ -352,7 +408,7 @@ int msm_kms_pm_prepare(struct device *dev)
 
 void msm_kms_pm_complete(struct device *dev)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(dev);
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
 	if (!priv || !priv->kms)
@@ -363,7 +419,7 @@ void msm_kms_pm_complete(struct device *dev)
 
 void msm_kms_shutdown(struct platform_device *pdev)
 {
-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+	struct msm_drm_private *priv = msm_drm_get_priv(&pdev->dev);
 	struct drm_device *drm = priv ? priv->dev : NULL;
 
 	/*
@@ -379,10 +435,17 @@ void msm_kms_shutdown(struct platform_device *pdev)
 
 void msm_drm_kms_post_init(struct device *dev)
 {
-	struct platform_device *pdev = to_platform_device(dev);
-	struct msm_drm_private *priv = platform_get_drvdata(pdev);
+	struct msm_drm_private *priv = msm_drm_get_priv(dev);
 	struct drm_device *ddev = priv->dev;
 
 	drm_kms_helper_poll_init(ddev);
 	drm_client_setup(ddev, NULL);
+
+	/*
+	 * KMS saves and restores the display state across system sleep
+	 * (msm_kms_pm_prepare/complete), so suspend needs no VT switch, as
+	 * fbdev declares when it is present. The switch would take the
+	 * display from the compositor's session on every suspend.
+	 */
+	pm_vt_switch_required(dev, false);
 }

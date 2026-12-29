@@ -8,6 +8,7 @@
 #include <linux/atomic.h>
 #include <linux/io-pgtable.h>
 #include <linux/pm.h>
+#include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spinlock.h>
 #include <drm/drm_auth.h>
@@ -115,6 +116,9 @@ struct panfrost_compatible {
 
 	/* GPU configuration quirks */
 	u8 gpu_quirks;
+
+	/* Optional OPP clock callback, for SoCs that pair a second clock */
+	config_clks_t opp_config_clks;
 };
 
 /**
@@ -135,6 +139,8 @@ struct panfrost_device {
 
 	void __iomem *iomem;
 	struct clk *clock;
+	struct clk *main_clock;
+	struct clk *park_clock;
 	struct clk *bus_clock;
 	struct clk *bus_ace_clock;
 	struct regulator_bulk_data *regulators;

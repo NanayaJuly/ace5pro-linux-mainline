@@ -1134,7 +1134,7 @@ struct a6xx_hfi_limits_tbl a840_limits_tbl[] = {
 			.msg_path = 0,
 			.lkg_en = 0,
 			.mode = 0,
-			.sid = 9,
+			.sid = 18,
 			.mit_time = 2000,
 			.curr_limit = 6000,
 		},
@@ -1658,6 +1658,7 @@ static const struct adreno_info a8xx_gpus[] = {
 			},
 			.clx_tbl = &a840_clx_tbl,
 			.limits_tbl = &a840_limits,
+			.bcl_data = 1,
 		},
 		.preempt_record_size = 19708 * SZ_1K,
 		.speedbins = ADRENO_SPEEDBINS(

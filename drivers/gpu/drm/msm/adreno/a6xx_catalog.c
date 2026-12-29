@@ -747,6 +747,16 @@ static const struct adreno_info a6xx_gpus[] = {
 		.gmem = (SZ_128K + SZ_4K),
 		.quirks = ADRENO_QUIRK_4GB_VA,
 		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
+		/*
+		 * The downstream qcom,pm-qos-active-latency of bengal and
+		 * khaje: the CPUs' cluster power collapse wakes in 1.6-2.1 ms.
+		 */
+		.cpu_latency_us = 422,
+		/*
+		 * The downstream driver samples every 10 ms. At 50 ms the
+		 * clock stays low for the first frames of an animation.
+		 */
+		.devfreq_polling_ms = 10,
 		.funcs = &a6xx_gmuwrapper_funcs,
 		.zapfw = "a610_zap.mdt",
 		.a6xx = &(const struct a6xx_info) {
@@ -759,14 +769,15 @@ static const struct adreno_info a6xx_gpus[] = {
 		/*
 		 * There are (at least) three SoCs implementing A610: SM6125
 		 * (trinket), SM6115 (bengal) and SM6225 (khaje). Trinket does
-		 * not have speedbinning, as only a single SKU exists and we
-		 * don't support khaje upstream yet.  Hence, this matching
-		 * table is only valid for bengal.
+		 * not have speedbinning, as only a single SKU exists. Fuses
+		 * 235 and 216 are khaje's, the others bengal's.
 		 */
 		.speedbins = ADRENO_SPEEDBINS(
 			{ 0,   0 },
 			{ 206, 1 },
+			{ 235, 1 },
 			{ 200, 2 },
+			{ 216, 2 },
 			{ 157, 3 },
 			{ 127, 4 },
 		),
@@ -818,6 +829,7 @@ static const struct adreno_info a6xx_gpus[] = {
 		),
 	}, {
 		.machine = "qcom,sm7150",
+		.revn = 618,
 		.chip_ids = ADRENO_CHIP_IDS(0x06010800),
 		.family = ADRENO_6XX_GEN1,
 		.fw = {
@@ -942,6 +954,31 @@ static const struct adreno_info a6xx_gpus[] = {
 			{ 138, 3 },
 			{ 169, 2 },
 			{ 180, 1 },
+		),
+	}, {
+		.chip_ids = ADRENO_CHIP_IDS(0x06020000),
+		.family = ADRENO_6XX_GEN3,
+		.fw = {
+			[ADRENO_FW_SQE] = "a650_sqe.fw",
+			[ADRENO_FW_GMU] = "a650_gmu.bin",
+		},
+		.gmem = SZ_512K,
+		.inactive_period = DRM_MSM_INACTIVE_PERIOD,
+		.quirks = ADRENO_QUIRK_HAS_CACHED_COHERENT |
+			  ADRENO_QUIRK_HAS_HW_APRIV,
+		.funcs = &a6xx_gpu_funcs,
+		.zapfw = "a620_zap.mbn",
+		.a6xx = &(const struct a6xx_info) {
+			.hwcg = a620_hwcg,
+			.protect = &a650_protect,
+			.gbif_cx = a640_gbif,
+			.gmu_cgc_mode = 0x00020200,
+			.prim_fifo_threshold = 0x00010000,
+		},
+		.speedbins = ADRENO_SPEEDBINS(
+			{ 0,   0 },
+			{ 132, 1 },
+			{ 115, 3 },
 		),
 	}, {
 		.chip_ids = ADRENO_CHIP_IDS(0x06020100),

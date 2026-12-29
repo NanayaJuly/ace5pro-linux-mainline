@@ -56,6 +56,7 @@ static const struct a6xx_limits_tbl name = {	\
  * @protect: CP_PROTECT settings
  * @pwrup_reglist pwrup reglist for preemption
  * @thinmem_config: GMU thinmem configuration
+ * @bcl_data: data sent with the BCL feature, 0 to leave BCL off
  */
 struct a6xx_info {
 	const struct adreno_reglist *hwcg;
@@ -73,6 +74,7 @@ struct a6xx_info {
 	const struct a6xx_hfi_clx_table_v2_cmd *clx_tbl;
 	const struct a6xx_limits_tbl *limits_tbl;
 	u32 thinmem_config;
+	u32 bcl_data;
 };
 
 struct a6xx_gpu {
@@ -134,6 +136,8 @@ struct a6xx_gpu {
 	void *htw_llc_slice;
 	bool have_mmu500;
 	bool hung;
+	/* The GPU interrupt is disabled across an A8xx slumber */
+	bool irq_quiesced;
 
 	u32 cached_aperture;
 	spinlock_t aperture_lock;
@@ -292,12 +296,10 @@ int a6xx_gmu_wait_for_idle(struct a6xx_gmu *gmu);
 
 bool a6xx_gmu_isidle(struct a6xx_gmu *gmu);
 
+bool a6xx_gmu_wait_fault_coredump(struct a6xx_gpu *a6xx_gpu);
 int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
 void a6xx_gmu_clear_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state);
 
-int a6xx_gmu_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
-int a6xx_gmu_wrapper_init(struct a6xx_gpu *a6xx_gpu, struct device_node *node);
-void a6xx_gmu_remove(struct a6xx_gpu *a6xx_gpu);
 void a6xx_gmu_sysprof_setup(struct msm_gpu *gpu, bool force_on);
 
 void a6xx_preempt_init(struct msm_gpu *gpu);

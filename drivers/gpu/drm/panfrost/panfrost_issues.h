@@ -265,8 +265,18 @@ enum panfrost_hw_issue {
 #define hw_issues_g57_r0p0 (\
 	BIT_ULL(HW_ISSUE_TTRX_3485))
 
+#define hw_issues_g78 (\
+	BIT_ULL(HW_ISSUE_9435) | \
+	BIT_ULL(HW_ISSUE_TTRX_2968_TTRX_3162))
+
+#define hw_issues_g78_r0p0 (\
+	BIT_ULL(HW_ISSUE_TTRX_3485))
+
 #define hw_issues_g68 (\
 	BIT_ULL(HW_ISSUE_TTRX_2968_TTRX_3162))
+
+#define hw_issues_g68_r0p0 (\
+	BIT_ULL(HW_ISSUE_TTRX_3485))
 
 #define hw_issues_g68_r1p0 (\
 	BIT_ULL(HW_ISSUE_TTRX_3485))

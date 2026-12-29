@@ -149,6 +149,8 @@ struct exynos_drm_crtc_ops {
 	void (*disable_plane)(struct exynos_drm_crtc *crtc,
 			      struct exynos_drm_plane *plane);
 	void (*atomic_flush)(struct exynos_drm_crtc *crtc);
+	/* Command-mode scanout around the bridge chain's panel transitions. */
+	void (*set_trigger)(struct exynos_drm_crtc *crtc, bool enable);
 	void (*te_handler)(struct exynos_drm_crtc *crtc);
 };
 
@@ -260,4 +262,7 @@ extern struct platform_driver rotator_driver;
 extern struct platform_driver scaler_driver;
 extern struct platform_driver gsc_driver;
 extern struct platform_driver mic_driver;
+extern struct platform_driver gs101_dpp_driver;
+extern struct platform_driver gs101_decon_driver;
+extern struct platform_driver gs101_dsi_driver;
 #endif

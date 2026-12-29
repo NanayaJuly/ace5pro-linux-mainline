@@ -24,6 +24,22 @@ bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 	return msm_dsi_host_is_wide_bus_enabled(msm_dsi->host);
 }
 
+unsigned long msm_dsi_cmd_pixel_rate(struct msm_dsi *msm_dsi,
+				     const struct drm_display_mode *mode)
+{
+	bool is_bonded_dsi = msm_dsi_is_bonded_dsi(msm_dsi);
+	unsigned long rate;
+
+	if (!msm_dsi_is_cmd_mode(msm_dsi))
+		return 0;
+
+	rate = dsi_cmd_pixel_rate(msm_dsi->host, is_bonded_dsi, mode);
+	if (is_bonded_dsi)
+		rate *= 2;
+
+	return rate;
+}
+
 static int dsi_get_phy(struct msm_dsi *msm_dsi)
 {
 	struct platform_device *pdev = msm_dsi->pdev;
@@ -119,7 +135,7 @@ destroy_dsi:
 
 static int dsi_bind(struct device *dev, struct device *master, void *data)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(master);
+	struct msm_drm_private *priv = msm_drm_get_priv(master);
 	struct msm_dsi *msm_dsi = dev_get_drvdata(dev);
 
 	/*
@@ -138,6 +154,13 @@ static int dsi_bind(struct device *dev, struct device *master, void *data)
 		msm_dsi->next_bridge = ext_bridge;
 	}
 
+	/*
+	 * Before the display controller takes the display over and the boot
+	 * framebuffer lets go of the link clocks.
+	 */
+	if (msm_mdss_boot_display(master))
+		msm_dsi_host_hold_boot_stream(msm_dsi->host, master);
+
 	priv->kms->dsi[msm_dsi->id] = msm_dsi;
 
 	return 0;
@@ -146,9 +169,10 @@ static int dsi_bind(struct device *dev, struct device *master, void *data)
 static void dsi_unbind(struct device *dev, struct device *master,
 		void *data)
 {
-	struct msm_drm_private *priv = dev_get_drvdata(master);
+	struct msm_drm_private *priv = msm_drm_get_priv(master);
 	struct msm_dsi *msm_dsi = dev_get_drvdata(dev);
 
+	msm_dsi_host_drop_boot_stream(msm_dsi->host);
 	msm_dsi_tx_buf_free(msm_dsi->host);
 	priv->kms->dsi[msm_dsi->id] = NULL;
 }

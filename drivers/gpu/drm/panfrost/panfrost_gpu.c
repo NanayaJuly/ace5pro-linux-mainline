@@ -4,6 +4,7 @@
 /* Copyright 2019 Collabora ltd. */
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
@@ -242,8 +243,11 @@ static const struct panfrost_model gpu_models[] = {
 	GPU_MODEL(g57, 0x9093,
 		GPU_REV(g57, 0, 0)),
 
+	GPU_MODEL(g78, 0x9002,
+		GPU_REV(g78, 0, 0)),
+
 	GPU_MODEL(g68, 0x9004,
-		  GPU_REV(g68, 1, 0), GPU_REV(g68, 1, 1)),
+		  GPU_REV(g68, 0, 0), GPU_REV(g68, 1, 0), GPU_REV(g68, 1, 1)),
 	{0},
 };
 
@@ -451,12 +455,27 @@ static u64 panfrost_get_core_mask(struct panfrost_device *pfdev)
 	return core_mask;
 }
 
+static void panfrost_gpu_park_clk(struct panfrost_device *pfdev, bool park)
+{
+	int ret;
+
+	if (!pfdev->park_clock || !pfdev->main_clock)
+		return;
+
+	ret = clk_set_parent(pfdev->clock,
+			     park ? pfdev->park_clock : pfdev->main_clock);
+	if (ret)
+		dev_err(pfdev->base.dev, "failed to %spark GPU clock: %d\n",
+			park ? "" : "un", ret);
+}
+
 void panfrost_gpu_power_on(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
 	u64 core_mask;
 
+	panfrost_gpu_park_clk(pfdev, true);
 	panfrost_gpu_init_quirks(pfdev);
 	core_mask = panfrost_get_core_mask(pfdev);
 
@@ -480,12 +499,21 @@ void panfrost_gpu_power_on(struct panfrost_device *pfdev)
 		val, val == pfdev->features.tiler_present, 10, 1000);
 	if (ret)
 		dev_err(pfdev->base.dev, "error powering up gpu tiler");
+
+	panfrost_gpu_park_clk(pfdev, false);
 }
 
 void panfrost_gpu_power_off(struct panfrost_device *pfdev)
 {
 	int ret;
 	u32 val;
+
+	/*
+	 * Park the GPU clock on the safe reference clock during shader
+	 * power-off and leave it parked while suspended so shader domain
+	 * power transitions do not run at PLL speed.
+	 */
+	panfrost_gpu_park_clk(pfdev, true);
 
 	gpu_write(pfdev, SHADER_PWROFF_LO, pfdev->features.shader_present);
 	ret = readl_relaxed_poll_timeout(pfdev->iomem + SHADER_PWRTRANS_LO,
@@ -555,6 +583,7 @@ int panfrost_gpu_init(struct panfrost_device *pfdev)
 void panfrost_gpu_fini(struct panfrost_device *pfdev)
 {
 	panfrost_gpu_power_off(pfdev);
+	panfrost_gpu_park_clk(pfdev, false);
 }
 
 u32 panfrost_gpu_get_latest_flush_id(struct panfrost_device *pfdev)

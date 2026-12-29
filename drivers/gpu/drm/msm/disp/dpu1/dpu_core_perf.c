@@ -87,14 +87,33 @@ static u64 _dpu_core_perf_calc_bw(const struct dpu_perf_cfg *perf_cfg,
 static u64 _dpu_core_perf_calc_clk(const struct dpu_perf_cfg *perf_cfg,
 		struct drm_crtc *crtc, struct drm_crtc_state *state)
 {
+	struct dpu_crtc_state *dpu_cstate = to_dpu_crtc_state(state);
+	struct drm_encoder *drm_enc;
 	struct drm_plane *plane;
 	struct dpu_plane_state *pstate;
 	struct drm_display_mode *mode;
+	u32 num_mixers = max_t(u32, dpu_cstate->num_mixers, 1);
 	u64 mode_clk;
 
 	mode = &state->adjusted_mode;
 
 	mode_clk = (u64)mode->vtotal * mode->hdisplay * drm_mode_vrefresh(mode);
+
+	/*
+	 * Command mode bursts compressed lines into the DSI CMD MDP FIFO at the
+	 * link rate rather than pacing them across the frame period. Keep the
+	 * MDP clock above the per-mixer burst drain rate so the FIFO does not
+	 * underflow (notably on 1:1:1 single-DSC panels).
+	 */
+	drm_for_each_encoder_mask(drm_enc, crtc->dev, state->encoder_mask) {
+		u64 cmd_clk;
+
+		if (dpu_encoder_get_intf_mode(drm_enc) != INTF_MODE_CMD)
+			continue;
+
+		cmd_clk = dpu_encoder_get_cmd_clk_rate(drm_enc, mode);
+		mode_clk = max(mode_clk, div_u64(cmd_clk, num_mixers));
+	}
 
 	drm_atomic_crtc_for_each_plane(plane, crtc) {
 		pstate = to_dpu_plane_state(plane->state);
@@ -127,7 +146,13 @@ static void _dpu_core_perf_calc_crtc(const struct dpu_core_perf *core_perf,
 	}
 
 	perf->bw_ctl = _dpu_core_perf_calc_bw(perf_cfg, state);
-	perf->max_per_pipe_ib = perf_cfg->min_dram_ib;
+	/*
+	 * min_dram_ib is the floor of the peak, not the peak: a panel whose
+	 * average is above it must not ask for less at its peak, or the memory
+	 * drops under what the interface fetches once nothing else votes.
+	 */
+	perf->max_per_pipe_ib = max_t(u32, perf_cfg->min_dram_ib,
+				      DIV_ROUND_UP_ULL(perf->bw_ctl, 1000));
 	perf->core_clk_rate = _dpu_core_perf_calc_clk(perf_cfg, crtc, state);
 	DRM_DEBUG_ATOMIC(
 		"crtc=%d clk_rate=%llu core_ib=%u core_ab=%u\n",

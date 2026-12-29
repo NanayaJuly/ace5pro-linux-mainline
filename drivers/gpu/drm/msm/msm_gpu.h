@@ -13,6 +13,7 @@
 #include <linux/interconnect.h>
 #include <linux/pm_opp.h>
 #include <linux/regulator/consumer.h>
+#include <linux/xarray.h>
 
 #include "msm_drv.h"
 #include "msm_fence.h"
@@ -30,6 +31,8 @@ struct msm_perfcntr_stream;
 struct msm_gpu_config {
 	const char *ioname;
 	unsigned int nr_rings;
+	/** @devfreq_polling_ms: the governor's sampling period, 0: default */
+	unsigned int devfreq_polling_ms;
 };
 
 /* So far, with hardware that I've seen to date, we can have:
@@ -150,6 +153,16 @@ struct msm_gpu_devfreq {
 	u64 busy_cycles;
 	/** @time: Time of last sampling period.  */
 	ktime_t time;
+
+	/**
+	 * @window_busy, @window_total: the last full polling window, in usec,
+	 * repeated to a governor run between polls
+	 */
+	unsigned long window_busy, window_total;
+	/** @repeated_window: the pending target was given the last window again */
+	bool repeated_window;
+	/** @governor_freq: the clock the last full window chose, without boosts */
+	unsigned long governor_freq;
 	/** @idle_time: Time of last transition to idle.  */
 	ktime_t idle_time;
 	/**
@@ -166,6 +179,20 @@ struct msm_gpu_devfreq {
 
 	/** @suspended: tracks if we're suspended */
 	bool suspended;
+	/** @active_sample: pending target has a sample from an active GPU */
+	bool active_sample;
+	/** @was_light: previous active sample requested a lower clock (devfreq lock) */
+	bool was_light;
+
+	/** @calm: active windows in a row the GPU kept its clock below the keep band */
+	unsigned int calm;
+	/** @probe_wait: calm windows before the next one-OPP step down */
+	unsigned int probe_wait;
+	/** @probe_age: windows since that step down, 0 when none is pending */
+	unsigned int probe_age;
+
+	/** @polling_ms: the governor's sampling period, 0: default */
+	unsigned int polling_ms;
 };
 
 struct msm_gpu {
@@ -392,6 +419,14 @@ msm_gpu_sysprof_no_ifpc(struct msm_gpu *gpu)
  * struct msm_context - per-drm_file context
  */
 struct msm_context {
+	/** @gem_lock: protects the GEM handle tracking below */
+	struct mutex gem_lock;
+	/** @gem_objects: per-object handle counts, indexed by object */
+	struct xarray gem_objects;
+	/** @gem_close_list: objects whose last handle was closed */
+	struct list_head gem_close_list;
+	/** @gem_close_work: tears down the mappings of closed objects */
+	struct work_struct gem_close_work;
 	/** @ctxlock: synchronizes access to submitqueues list, etc */
 	struct rw_semaphore ctxlock;
 	/** @submitqueues: list of &msm_gpu_submitqueue created by userspace */
@@ -733,6 +768,7 @@ void msm_devfreq_cleanup(struct msm_gpu *gpu);
 void msm_devfreq_resume(struct msm_gpu *gpu);
 void msm_devfreq_suspend(struct msm_gpu *gpu);
 void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor);
+void msm_devfreq_boost_step(struct msm_gpu *gpu);
 void msm_devfreq_active(struct msm_gpu *gpu);
 void msm_devfreq_idle(struct msm_gpu *gpu);
 
@@ -752,6 +788,7 @@ msm_gpu_create_private_vm(struct msm_gpu *gpu, struct task_struct *task,
 void msm_gpu_cleanup(struct msm_gpu *gpu);
 
 struct msm_gpu *adreno_load_gpu(struct drm_device *dev);
+int adreno_system_suspend(struct device *dev);
 bool adreno_has_gpu(struct device_node *node);
 void __init adreno_register(void);
 void __exit adreno_unregister(void);

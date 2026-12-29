@@ -16,6 +16,14 @@ static struct msm_gpu *fctx2gpu(struct msm_fence_context *fctx)
 	return priv->gpu;
 }
 
+/*
+ * How long before a fence's deadline a pending fence raises the clock. With
+ * 3 ms a frame that was only submitted late raised it whatever its GPU work:
+ * a browser scrolling at 120 Hz held an Adreno at its top OPP with every
+ * frame on time and the GPU under 40 % busy.
+ */
+#define MSM_DEADLINE_LEAD_US	1000
+
 static enum hrtimer_restart deadline_timer(struct hrtimer *t)
 {
 	struct msm_fence_context *fctx = container_of(t,
@@ -35,7 +43,7 @@ static void deadline_work(struct kthread_work *work)
 	if (msm_fence_completed(fctx, fctx->next_deadline_fence))
 		return;
 
-	msm_devfreq_boost(fctx2gpu(fctx), 2);
+	msm_devfreq_boost_step(fctx2gpu(fctx));
 }
 
 
@@ -133,24 +141,48 @@ static void msm_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
 {
 	struct msm_fence *f = to_msm_fence(fence);
 	struct msm_fence_context *fctx = f->fctx;
+	uint32_t seqno = (uint32_t)fence->seqno;
 	unsigned long flags;
+	bool arm = false;
 	ktime_t now;
 
 	spin_lock_irqsave(&fctx->spinlock, flags);
 	now = ktime_get();
 
+	/*
+	 * One timer serves the context: it fires MSM_DEADLINE_LEAD_US before
+	 * the earliest pending deadline and boosts unless the newest fence given a
+	 * deadline has signaled. Fences of a context signal in order, so that
+	 * fence covers the earlier ones. Seqnos wrap (a context starts 256
+	 * fences before the rollover), so the newest is the later one in
+	 * fence order, never the larger number: with max() the value stuck
+	 * before the rollover, counted as signaled, and every later deadline
+	 * was cancelled by the next fence to signal. A later fence with an
+	 * equal or later deadline still becomes the one the timer checks: a
+	 * compositor's frame and the client buffer it waits for share one
+	 * deadline.
+	 */
 	if (ktime_after(now, fctx->next_deadline) ||
-			ktime_before(deadline, fctx->next_deadline)) {
+	    msm_fence_completed(fctx, fctx->next_deadline_fence)) {
 		fctx->next_deadline = deadline;
-		fctx->next_deadline_fence =
-			max(fctx->next_deadline_fence, (uint32_t)fence->seqno);
+		fctx->next_deadline_fence = seqno;
+		arm = true;
+	} else {
+		if (fence_after(seqno, fctx->next_deadline_fence))
+			fctx->next_deadline_fence = seqno;
+		if (ktime_before(deadline, fctx->next_deadline)) {
+			fctx->next_deadline = deadline;
+			arm = true;
+		}
+	}
 
+	if (arm) {
 		/*
-		 * Set timer to trigger boost 3ms before deadline, or
-		 * if we are already less than 3ms before the deadline
-		 * schedule boost work immediately.
+		 * Set timer to trigger boost MSM_DEADLINE_LEAD_US before the
+		 * deadline, or if we are already closer to it schedule boost
+		 * work immediately.
 		 */
-		deadline = ktime_sub(deadline, ms_to_ktime(3));
+		deadline = ktime_sub(deadline, us_to_ktime(MSM_DEADLINE_LEAD_US));
 
 		if (ktime_after(now, deadline)) {
 			kthread_queue_work(fctx2gpu(fctx)->worker,

@@ -3,7 +3,10 @@
  */
 
 #define pr_fmt(fmt)	"[drm:%s:%d] " fmt, __func__, __LINE__
+#include <linux/delay.h>
+
 #include "dpu_encoder_phys.h"
+#include "dpu_hw_dsc.h"
 #include "dpu_hw_interrupts.h"
 #include "dpu_hw_merge3d.h"
 #include "dpu_core_irq.h"
@@ -14,6 +17,7 @@
 
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_fixed.h>
 
 #define DPU_DEBUG_VIDENC(e, fmt, ...) DPU_DEBUG("enc%d intf%d " fmt, \
 		(e) && (e)->parent ? \
@@ -130,12 +134,13 @@ static void drm_mode_to_intf_timing_params(
 	if (phys_enc->hw_intf->cap->type != INTF_DP && timing->compression_en) {
 		struct drm_dsc_config *dsc =
 		       dpu_encoder_get_dsc_config(phys_enc->parent);
-		/*
-		 * TODO: replace drm_dsc_get_bpp_int with logic to handle
-		 * fractional part if there is fraction
-		 */
-		timing->width = DIV_ROUND_UP(timing->width * drm_dsc_get_bpp_int(dsc),
-					     dsc->bits_per_component * 3);
+		s64 comp_ratio, width;
+
+		width = drm_fixp_from_fraction(timing->width, 1);
+		comp_ratio = drm_fixp_from_fraction(mult_frac(100, dsc->bits_per_component * 3,
+							      drm_dsc_get_bpp_int(dsc)), 100);
+		width = drm_fixp_div(width, comp_ratio);
+		timing->width = drm_fixp2int_ceil(width);
 		timing->xres = timing->width;
 		timing->dce_bytes_per_line = msm_dsc_get_bytes_per_line(dsc);
 	}
@@ -263,6 +268,7 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	u32 fmt_fourcc;
 	unsigned long lock_flags;
 	struct dpu_hw_intf_cfg intf_cfg = { 0 };
+	struct dpu_hw_intf_status status = { 0 };
 
 	drm_mode_init(&mode, &phys_enc->cached_mode);
 
@@ -313,9 +319,61 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 	if (intf_cfg.mode_3d && phys_enc->hw_pp->merge_3d)
 		intf_cfg.merge_3d = phys_enc->hw_pp->merge_3d->idx;
 
+	/*
+	 * A disable stops the timing engine: one found running here is the
+	 * bootloader's. While the display goes on showing that stream the
+	 * engine runs through this setup, of the mode it already has, and the
+	 * first flush puts our layout under it. A stream that ended leaves an
+	 * engine to stop, and to set up as after any disable.
+	 */
+	phys_enc->hw_intf->ops.get_status(phys_enc->hw_intf, &status);
+	if (status.is_en) {
+		intf_cfg.boot_stream = dpu_encoder_boot_stream(phys_enc->parent);
+		if (!intf_cfg.boot_stream) {
+			phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
+			/* Longer than a frame of any mode. */
+			msleep(50);
+		}
+		drm_info(phys_enc->parent->dev, "intf_%d: bootloader's stream %s at frame %u\n",
+			 phys_enc->hw_intf->idx - INTF_0,
+			 intf_cfg.boot_stream ? "goes on" : "stopped", status.frame_count);
+	}
+
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
 	phys_enc->hw_intf->ops.setup_timing_gen(phys_enc->hw_intf,
 			&timing_params, fmt);
+
+	/*
+	 * When taking over a bootloader stream that used more DSC blocks than
+	 * our mode (e.g. 4-DSC boot splash -> 2-DSC Linux mode), setup_intf_cfg
+	 * drops the extra DSCs from CTL_DSC_ACTIVE. Disable and unbind those
+	 * dropped DSC blocks from their pingpongs and flush them on this CTL so
+	 * they do not keep hijacking pingpongs later assigned to another CRTC.
+	 */
+	if (intf_cfg.boot_stream && phys_enc->hw_ctl->ops.get_active_dsc) {
+		struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
+		u32 dropped_dsc = ctl->ops.get_active_dsc(ctl) & ~intf_cfg.dsc;
+		struct dpu_rm *rm = &phys_enc->dpu_kms->rm;
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(rm->dsc_blks); i++) {
+			struct dpu_hw_dsc *hw_dsc;
+
+			if (!(dropped_dsc & BIT(i)) || !rm->dsc_blks[i])
+				continue;
+
+			hw_dsc = to_dpu_hw_dsc(rm->dsc_blks[i]);
+			if (hw_dsc->ops.dsc_disable)
+				hw_dsc->ops.dsc_disable(hw_dsc);
+			if (hw_dsc->ops.dsc_bind_pingpong_blk)
+				hw_dsc->ops.dsc_bind_pingpong_blk(hw_dsc,
+								  PINGPONG_NONE);
+			if (ctl->ops.update_pending_flush_dsc)
+				ctl->ops.update_pending_flush_dsc(ctl,
+								  hw_dsc->idx);
+		}
+	}
+
 	phys_enc->hw_ctl->ops.setup_intf_cfg(phys_enc->hw_ctl, &intf_cfg);
 
 	/* setup which pp blk will connect to this intf */
@@ -329,7 +387,59 @@ static void dpu_encoder_phys_vid_setup_timing_engine(
 
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 
-	programmable_fetch_config(phys_enc, &timing_params);
+	/*
+	 * The running engine keeps the fetch start the bootloader gave it:
+	 * without it, it fetched no further frame.
+	 */
+	if (!intf_cfg.boot_stream)
+		programmable_fetch_config(phys_enc, &timing_params);
+
+	/*
+	 * Configure hardware Adaptive Variable Refresh (AVR) if the connected
+	 * video-mode panel advertises a VRR minimum refresh rate below the
+	 * current mode's nominal refresh rate.
+	 */
+	if (phys_enc->connector && phys_enc->hw_intf->ops.setup_avr &&
+	    phys_enc->hw_intf->ops.avr_ctrl) {
+		u32 min_vfreq = phys_enc->connector->display_info.monitor_range.min_vfreq;
+		u32 default_fps = drm_mode_vrefresh(&phys_enc->cached_mode);
+		struct drm_crtc *crtc = phys_enc->parent->crtc;
+		bool was_avr = phys_enc->avr_enabled;
+		bool want_avr;
+
+		phys_enc->avr_min_vfreq = 0;
+		phys_enc->avr_enabled = false;
+		if (min_vfreq && default_fps >= min_vfreq * 2) {
+			u32 step_lines = phys_enc->cached_mode.vtotal;
+
+			phys_enc->avr_min_vfreq = min_vfreq;
+			want_avr = crtc && crtc->state && crtc->state->vrr_enabled;
+
+			if (dpu_encoder_phys_vid_is_master(phys_enc) &&
+			    (want_avr || was_avr))
+				dpu_encoder_setup_dsi_avr(phys_enc->parent, want_avr);
+
+			spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->hw_intf->ops.setup_avr(phys_enc->hw_intf,
+							 &timing_params,
+							 default_fps,
+							 min_vfreq);
+			phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf,
+							want_avr, step_lines);
+			spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->avr_enabled = want_avr;
+		} else if (was_avr) {
+			if (dpu_encoder_phys_vid_is_master(phys_enc))
+				dpu_encoder_setup_dsi_avr(phys_enc->parent, false);
+
+			spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, false, 0);
+			spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+		}
+	} else {
+		phys_enc->avr_min_vfreq = 0;
+		phys_enc->avr_enabled = false;
+	}
 }
 
 static void dpu_encoder_phys_vid_vblank_irq(void *arg)
@@ -391,6 +501,8 @@ static void dpu_encoder_phys_vid_atomic_mode_set(
 	phys_enc->irq[INTR_IDX_VSYNC] = phys_enc->hw_intf->cap->intr_vsync;
 
 	phys_enc->irq[INTR_IDX_UNDERRUN] = phys_enc->hw_intf->cap->intr_underrun;
+
+	phys_enc->connector = conn_state ? conn_state->connector : NULL;
 }
 
 static int dpu_encoder_phys_vid_control_vblank_irq(
@@ -533,14 +645,18 @@ static int dpu_encoder_phys_vid_wait_for_commit_done(
 		struct dpu_encoder_phys *phys_enc)
 {
 	struct dpu_hw_ctl *hw_ctl = phys_enc->hw_ctl;
+	unsigned int timeout_ms = 50;
 	int ret;
 
 	if (!hw_ctl)
 		return 0;
 
+	if (phys_enc->avr_enabled && phys_enc->avr_min_vfreq)
+		timeout_ms = max(timeout_ms, 3000U / phys_enc->avr_min_vfreq);
+
 	ret = wait_event_timeout(phys_enc->pending_kickoff_wq,
 		(hw_ctl->ops.get_flush_register(hw_ctl) == 0),
-		msecs_to_jiffies(50));
+		msecs_to_jiffies(timeout_ms));
 	if (ret <= 0) {
 		DPU_ERROR("vblank timeout: %x\n", hw_ctl->ops.get_flush_register(hw_ctl));
 		return -ETIMEDOUT;
@@ -555,10 +671,50 @@ static void dpu_encoder_phys_vid_prepare_for_kickoff(
 	struct dpu_hw_ctl *ctl;
 	int rc;
 	struct drm_encoder *drm_enc;
+	struct drm_crtc *crtc;
+	unsigned long lock_flags;
 
 	drm_enc = phys_enc->parent;
-
+	crtc = drm_enc ? drm_enc->crtc : NULL;
 	ctl = phys_enc->hw_ctl;
+
+	/*
+	 * After atomic_begin cleared the pending flush: the interface takes a
+	 * refresh switch's timing with this kickoff.
+	 */
+	if (phys_enc->refresh_flush) {
+		phys_enc->refresh_flush = false;
+		if (!(dpu_encoder_phys_vid_needs_single_flush(phys_enc) &&
+		      !dpu_encoder_phys_vid_is_master(phys_enc)))
+			ctl->ops.update_pending_flush_intf(ctl, phys_enc->hw_intf->idx);
+	}
+
+	if (phys_enc->avr_min_vfreq && phys_enc->hw_intf &&
+	    phys_enc->hw_intf->ops.avr_ctrl) {
+		bool want_avr = crtc && crtc->state && crtc->state->vrr_enabled;
+
+		if (want_avr != phys_enc->avr_enabled) {
+			u32 step_lines = phys_enc->cached_mode.vtotal;
+
+			if (dpu_encoder_phys_vid_is_master(phys_enc))
+				dpu_encoder_setup_dsi_avr(drm_enc, want_avr);
+
+			spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf,
+							want_avr, step_lines);
+			if (!want_avr && phys_enc->hw_intf->ops.avr_trigger)
+				phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+			spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+			phys_enc->avr_enabled = want_avr;
+
+			if (ctl && ctl->ops.update_pending_flush_intf &&
+			    (!dpu_encoder_phys_vid_needs_single_flush(phys_enc) ||
+			     dpu_encoder_phys_vid_is_master(phys_enc)))
+				ctl->ops.update_pending_flush_intf(ctl,
+								   phys_enc->hw_intf->idx);
+		}
+	}
+
 	if (!ctl->ops.wait_reset_status)
 		return;
 
@@ -581,6 +737,7 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	unsigned long lock_flags;
 	int ret;
 	struct dpu_hw_intf_status intf_status = {0};
+	bool had_avr;
 
 	if (!phys_enc->parent || !phys_enc->parent->dev) {
 		DPU_ERROR("invalid encoder/device\n");
@@ -602,10 +759,20 @@ static void dpu_encoder_phys_vid_disable(struct dpu_encoder_phys *phys_enc)
 	}
 
 	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	had_avr = phys_enc->avr_enabled;
+	if (phys_enc->avr_enabled && phys_enc->hw_intf->ops.avr_ctrl) {
+		phys_enc->hw_intf->ops.avr_ctrl(phys_enc->hw_intf, false, 0);
+		if (phys_enc->hw_intf->ops.avr_trigger)
+			phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		phys_enc->avr_enabled = false;
+	}
 	phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 0);
 	if (dpu_encoder_phys_vid_is_master(phys_enc))
 		dpu_encoder_phys_inc_pending(phys_enc);
 	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	if (had_avr && dpu_encoder_phys_vid_is_master(phys_enc))
+		dpu_encoder_setup_dsi_avr(phys_enc->parent, false);
 
 	/*
 	 * Wait for a vsync so we know the ENABLE=0 latched before
@@ -665,6 +832,11 @@ static void dpu_encoder_phys_vid_handle_post_kickoff(
 		phys_enc->hw_intf->ops.enable_timing(phys_enc->hw_intf, 1);
 		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 		phys_enc->enable_state = DPU_ENC_ENABLED;
+	} else if (phys_enc->avr_enabled && phys_enc->hw_intf &&
+		   phys_enc->hw_intf->ops.avr_trigger) {
+		spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+		phys_enc->hw_intf->ops.avr_trigger(phys_enc->hw_intf);
+		spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
 	}
 }
 
@@ -736,6 +908,87 @@ static int dpu_encoder_phys_vid_get_frame_count(
 	return s.frame_count;
 }
 
+/*
+ * The cached mode is a new refresh rate of the running one: its porches go
+ * into the running timing engine, which takes them at the frame boundary
+ * after the next kickoff flushes the interface.
+ *
+ * The engine keeps the programmable fetch it runs with, the bootloader's on
+ * a stream taken over (see dpu_encoder_phys_vid_setup_timing_engine()), as
+ * many lines before the end of the new frame as of the old one, and never
+ * before its front porch.
+ */
+static void dpu_encoder_phys_vid_set_refresh(struct dpu_encoder_phys *phys_enc)
+{
+	struct dpu_hw_intf *intf = phys_enc->hw_intf;
+	struct dpu_hw_intf_timing_params timing_params = { 0 };
+	struct dpu_hw_intf_prog_fetch fetch = { 0 };
+	struct drm_display_mode mode;
+	const struct msm_format *fmt;
+	unsigned long lock_flags;
+	u32 fmt_fourcc, hsync_period = 0, vsync_period = 0;
+	bool disable_dsi_avr = false;
+
+	if (!intf->ops.setup_timing_gen || !intf->ops.get_prg_fetch ||
+	    !intf->ops.setup_prg_fetch)
+		return;
+
+	drm_mode_init(&mode, &phys_enc->cached_mode);
+	fmt_fourcc = dpu_encoder_get_drm_fmt(phys_enc);
+	if (phys_enc->split_role != ENC_ROLE_SOLO || fmt_fourcc == DRM_FORMAT_YUV420) {
+		mode.hdisplay >>= 1;
+		mode.htotal >>= 1;
+		mode.hsync_start >>= 1;
+		mode.hsync_end >>= 1;
+		mode.hskew >>= 1;
+	}
+
+	drm_mode_to_intf_timing_params(phys_enc, &mode, &timing_params);
+	fmt = mdp_get_format(&phys_enc->dpu_kms->base, fmt_fourcc, 0);
+
+	spin_lock_irqsave(phys_enc->enc_spinlock, lock_flags);
+	intf->ops.get_prg_fetch(intf, &fetch, &hsync_period, &vsync_period);
+	if (fetch.enable && hsync_period && fetch.fetch_start &&
+	    fetch.fetch_start <= vsync_period) {
+		u32 lines = (vsync_period - (fetch.fetch_start - 1)) / hsync_period;
+
+		lines = min(lines, timing_params.v_front_porch);
+		fetch.fetch_start = (get_vertical_total(&timing_params) - lines) *
+				    get_horizontal_total(&timing_params) + 1;
+	}
+	intf->ops.setup_timing_gen(intf, &timing_params, fmt);
+	if (fetch.enable)
+		intf->ops.setup_prg_fetch(intf, &fetch);
+	if (phys_enc->connector && intf->ops.setup_avr && intf->ops.avr_ctrl) {
+		u32 min_vfreq = phys_enc->connector->display_info.monitor_range.min_vfreq;
+		u32 default_fps = drm_mode_vrefresh(&phys_enc->cached_mode);
+
+		if (min_vfreq && default_fps >= min_vfreq * 2) {
+			phys_enc->avr_min_vfreq = min_vfreq;
+			intf->ops.setup_avr(intf, &timing_params, default_fps,
+					    min_vfreq);
+			if (phys_enc->avr_enabled)
+				intf->ops.avr_ctrl(intf, true,
+						   phys_enc->cached_mode.vtotal);
+		} else {
+			phys_enc->avr_min_vfreq = 0;
+			if (phys_enc->avr_enabled) {
+				intf->ops.avr_ctrl(intf, false, 0);
+				if (intf->ops.avr_trigger)
+					intf->ops.avr_trigger(intf);
+				phys_enc->avr_enabled = false;
+				disable_dsi_avr = true;
+			}
+		}
+	}
+	spin_unlock_irqrestore(phys_enc->enc_spinlock, lock_flags);
+
+	if (disable_dsi_avr && dpu_encoder_phys_vid_is_master(phys_enc))
+		dpu_encoder_setup_dsi_avr(phys_enc->parent, false);
+
+	phys_enc->refresh_flush = true;
+}
+
 static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 {
 	ops->is_master = dpu_encoder_phys_vid_is_master;
@@ -752,6 +1005,7 @@ static void dpu_encoder_phys_vid_init_ops(struct dpu_encoder_phys_ops *ops)
 	ops->needs_single_flush = dpu_encoder_phys_vid_needs_single_flush;
 	ops->get_line_count = dpu_encoder_phys_vid_get_line_count;
 	ops->get_frame_count = dpu_encoder_phys_vid_get_frame_count;
+	ops->set_refresh = dpu_encoder_phys_vid_set_refresh;
 }
 
 /**

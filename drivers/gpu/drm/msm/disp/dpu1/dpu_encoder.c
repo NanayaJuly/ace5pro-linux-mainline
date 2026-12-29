@@ -13,8 +13,10 @@
 #include <linux/seq_file.h>
 
 #include <drm/drm_atomic.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_file.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_framebuffer.h>
 
@@ -55,7 +57,7 @@
 #define MAX_PHYS_ENCODERS_PER_VIRTUAL \
 	(MAX_H_TILES_PER_DISPLAY * NUM_PHYS_ENCODER_TYPES)
 
-#define MAX_CHANNELS_PER_ENC 2
+#define MAX_CHANNELS_PER_ENC 4
 #define MAX_CWB_PER_ENC 2
 
 #define IDLE_SHORT_TIMEOUT	1
@@ -289,6 +291,20 @@ bool dpu_encoder_is_widebus_enabled(const struct drm_encoder *drm_enc)
 		return msm_dsi_wide_bus_enabled(priv->kms->dsi[index]);
 
 	return false;
+}
+
+u64 dpu_encoder_get_cmd_clk_rate(const struct drm_encoder *drm_enc,
+				 const struct drm_display_mode *mode)
+{
+	const struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	const struct msm_display_info *disp_info = &dpu_enc->disp_info;
+	int index = disp_info->h_tile_instance[0];
+
+	if (disp_info->intf_type != INTF_DSI)
+		return 0;
+
+	return msm_dsi_cmd_pixel_rate(priv->kms->dsi[index], mode);
 }
 
 /**
@@ -653,15 +669,30 @@ struct drm_dsc_config *dpu_encoder_get_dsc_config(struct drm_encoder *drm_enc)
 	return NULL;
 }
 
+/**
+ * dpu_encoder_boot_stream - whether the encoder's display goes on showing the
+ *   video stream the bootloader started
+ * @drm_enc: Pointer to encoder structure
+ */
+bool dpu_encoder_boot_stream(struct drm_encoder *drm_enc)
+{
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int index = dpu_enc->disp_info.h_tile_instance[0];
+
+	if (dpu_enc->disp_info.intf_type == INTF_DSI)
+		return msm_dsi_boot_stream(priv->kms->dsi[index]);
+
+	return false;
+}
+
 void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 				 struct msm_display_topology *topology,
 				 struct drm_atomic_commit *state,
 				 const struct drm_display_mode *adj_mode)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
-	struct msm_drm_private *priv = dpu_enc->base.dev->dev_private;
 	struct msm_display_info *disp_info = &dpu_enc->disp_info;
-	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
 	struct drm_connector *connector;
 	struct drm_connector_state *conn_state;
 	struct drm_framebuffer *fb;
@@ -675,22 +706,12 @@ void dpu_encoder_update_topology(struct drm_encoder *drm_enc,
 
 	dsc = dpu_encoder_get_dsc_config(drm_enc);
 
-	/* We only support 2 DSC mode (with 2 LM and 1 INTF) */
-	if (dsc) {
-		/*
-		 * Use 2 DSC encoders, 2 layer mixers and 1 or 2 interfaces
-		 * when Display Stream Compression (DSC) is enabled,
-		 * and when enough DSC blocks are available.
-		 * This is power-optimal and can drive up to (including) 4k
-		 * screens.
-		 */
-		WARN(topology->num_intf > 2,
-		     "DSC topology cannot support more than 2 interfaces\n");
-		if (topology->num_intf >= 2 || dpu_kms->catalog->dsc_count >= 2)
-			topology->num_dsc = 2;
-		else
-			topology->num_dsc = 1;
-	}
+	/*
+	 * Pass the panel's slice count as the upper bound on DSC engines;
+	 * dpu_crtc_get_topology() selects the final 1:1:1 or 2:2:1 layout.
+	 */
+	if (dsc)
+		topology->num_dsc = max_t(u32, dsc->slice_count, 1);
 
 	connector = drm_atomic_get_new_connector_for_encoder(state, drm_enc);
 	if (!connector)
@@ -749,6 +770,118 @@ bool dpu_encoder_needs_modeset(struct drm_encoder *drm_enc, struct drm_atomic_co
 	}
 
 	return false;
+}
+
+static struct msm_dsi *dpu_encoder_dsi(struct drm_encoder *drm_enc)
+{
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	return priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]];
+}
+
+/**
+ * dpu_encoder_can_set_refresh - whether the encoder's display goes from
+ * @old to @new between two frames, without a modeset
+ * @drm_enc: the encoder
+ * @old: the running mode
+ * @new: the new mode, the same picture with other blanking
+ *
+ * Two kinds of DSI display do, both with a panel driver that switches rates
+ * while lit:
+ *
+ * - a command mode panel on one link, to a mode that differs in vertical
+ *   blank alone: the panel paces the frames, and the link timing stays;
+ * - a video mode panel, to a mode whose link rate is the old one's
+ *   (msm_dsi_can_set_refresh()): the timing engines take the new porches
+ *   at a frame boundary, and the link keeps its clocks.
+ */
+bool dpu_encoder_can_set_refresh(struct drm_encoder *drm_enc,
+				 const struct drm_display_mode *old,
+				 const struct drm_display_mode *new)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI)
+		return false;
+
+	if (dpu_enc->disp_info.is_cmd_mode) {
+		if (dpu_enc->num_phys_encs != 1 || old->clock != new->clock ||
+		    old->hsync_start != new->hsync_start ||
+		    old->hsync_end != new->hsync_end ||
+		    old->htotal != new->htotal || old->hskew != new->hskew ||
+		    old->vtotal == new->vtotal)
+			return false;
+	} else if (!msm_dsi_can_set_refresh(dpu_encoder_dsi(drm_enc), old, new)) {
+		return false;
+	}
+
+	drm_for_each_bridge_in_chain(drm_enc, bridge)
+		if (drm_bridge_is_panel(bridge))
+			return drm_panel_bridge_can_set_refresh(bridge, old, new);
+
+	return false;
+}
+
+/**
+ * dpu_encoder_set_refresh - switch the encoder's display to the refresh
+ * rate of @mode between two frames, without a modeset
+ * @drm_enc: an encoder for which dpu_encoder_can_set_refresh() holds
+ * @mode: the new adjusted mode
+ */
+void dpu_encoder_set_refresh(struct drm_encoder *drm_enc,
+			     const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	unsigned int i;
+	int ret = -ENODEV;
+
+	if (!dpu_enc->disp_info.is_cmd_mode) {
+		ret = msm_dsi_set_refresh(dpu_encoder_dsi(drm_enc), mode);
+		if (ret)
+			DPU_ERROR_ENC(dpu_enc, "link kept its timing: %d\n", ret);
+		ret = -ENODEV;
+	}
+
+	drm_for_each_bridge_in_chain(drm_enc, bridge) {
+		if (drm_bridge_is_panel(bridge)) {
+			ret = drm_panel_bridge_set_refresh(bridge, mode);
+			break;
+		}
+	}
+	if (ret)
+		DPU_ERROR_ENC(dpu_enc, "panel kept its refresh rate: %d\n", ret);
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		drm_mode_copy(&phys->cached_mode, mode);
+		if (phys->ops.set_refresh)
+			phys->ops.set_refresh(phys);
+	}
+}
+
+/**
+ * dpu_encoder_refresh_done - the first frame after dpu_encoder_set_refresh()
+ * is out
+ * @drm_enc: the encoder
+ */
+void dpu_encoder_refresh_done(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	if (dpu_enc->disp_info.intf_type == INTF_DSI &&
+	    !dpu_enc->disp_info.is_cmd_mode)
+		msm_dsi_refresh_done(dpu_encoder_dsi(drm_enc));
+}
+
+void dpu_encoder_setup_dsi_avr(struct drm_encoder *drm_enc, bool enable)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	if (dpu_enc->disp_info.intf_type == INTF_DSI &&
+	    !dpu_enc->disp_info.is_cmd_mode)
+		msm_dsi_setup_avr(dpu_encoder_dsi(drm_enc), enable);
 }
 
 static void _dpu_encoder_update_vsync_source(struct dpu_encoder_virt *dpu_enc,
@@ -1222,9 +1355,10 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	num_dsc = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						drm_enc->crtc, DPU_HW_BLK_DSC,
 						hw_dsc, ARRAY_SIZE(hw_dsc));
-	for (i = 0; i < num_dsc; i++) {
-		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
-		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		dpu_enc->hw_dsc[i] = i < num_dsc ? to_dpu_hw_dsc(hw_dsc[i]) : NULL;
+		if (dpu_enc->hw_dsc[i])
+			dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
 	}
 
 	dpu_enc->dsc_mask = dsc_mask;
@@ -1985,6 +2119,37 @@ dpu_encoder_dsc_initial_line_calc(struct drm_dsc_config *dsc,
 	return DIV_ROUND_UP(total_pixels, dsc->slice_width);
 }
 
+/*
+ * In DSC merge mode the outputs of two encoders are multiplexed chunk by
+ * chunk into one interface, so each encoder has to buffer a whole chunk on
+ * top of its own pipeline latency before the multiplexer starts. This is the
+ * DSC 1.2 core latency model for that case, one soft slice per encoder:
+ * the sub-stream multiplexer delay for the core's 10 bpc maximum, the
+ * output buffer width and the extra chunk.
+ */
+static u32
+dpu_encoder_dsc_merge_initial_line_calc(struct drm_dsc_config *dsc)
+{
+	int bpp = dsc->bits_per_pixel >> 4;
+	int ob_data_width = 64;
+	int ssm_out_latency, obuf_latency, total_pixels;
+
+	/* four components (native 4:2:x) need two output words */
+	if (dsc->native_420 || dsc->native_422)
+		ob_data_width = 128;
+	if (dsc->native_422)
+		bpp *= 2;
+
+	/* 28 cycles pipeline latency, max_ssm_delay = 4 * 11 + 48 - 1 */
+	ssm_out_latency = 28 + 3 * (91 + 2);
+	obuf_latency = DIV_ROUND_UP(9 * ob_data_width + 48, bpp) + 1;
+	total_pixels = dsc->initial_xmit_delay + ssm_out_latency + obuf_latency +
+		       DIV_ROUND_UP(8 * dsc->slice_chunk_size, bpp);
+
+	return DIV_ROUND_UP(total_pixels, dsc->native_422 ?
+			    dsc->slice_width / 2 : dsc->slice_width);
+}
+
 static void dpu_encoder_dsc_pipe_cfg(struct dpu_hw_ctl *ctl,
 				     struct dpu_hw_dsc *hw_dsc,
 				     struct dpu_hw_pingpong *hw_pp,
@@ -2018,6 +2183,7 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 	struct dpu_hw_ctl *ctl = enc_master->hw_ctl;
 	struct dpu_hw_dsc *hw_dsc[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_pingpong *hw_pp[MAX_CHANNELS_PER_ENC];
+	struct drm_dsc_config pair_dsc;
 	int this_frame_slices;
 	int intf_ip_w, enc_ip_w;
 	int dsc_common_mode;
@@ -2051,6 +2217,20 @@ static void dpu_encoder_prep_dsc(struct dpu_encoder_virt *dpu_enc,
 
 	enc_ip_w = intf_ip_w / num_dsc;
 	initial_lines = dpu_encoder_dsc_initial_line_calc(dsc, enc_ip_w);
+
+	/*
+	 * In DSC merge mode each pair of encoders works in tandem on the part
+	 * of the picture that goes to one interface, so with more than one
+	 * interface the pair is programmed with that part's width, not with the
+	 * width of the whole panel.
+	 */
+	if ((dsc_common_mode & DSC_MODE_MULTIPLEX) && dpu_enc->num_phys_encs > 1) {
+		initial_lines = dpu_encoder_dsc_merge_initial_line_calc(dsc);
+
+		pair_dsc = *dsc;
+		pair_dsc.pic_width = pic_width / dpu_enc->num_phys_encs;
+		dsc = &pair_dsc;
+	}
 
 	for (i = 0; i < num_dsc; i++)
 		dpu_encoder_dsc_pipe_cfg(ctl, hw_dsc[i], hw_pp[i],
@@ -2133,10 +2313,18 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	unsigned long timeout_ms;
+	u32 vrefresh;
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
-	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 /
-			drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
+	vrefresh = drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
+	if (dpu_enc->cur_master && dpu_enc->cur_master->avr_enabled &&
+	    dpu_enc->cur_master->avr_min_vfreq)
+		vrefresh = min(vrefresh, dpu_enc->cur_master->avr_min_vfreq);
+	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 / vrefresh;
+	/* A command mode frame may wait TE_WAIT_MS for a slow TE first. */
+	if (dpu_enc->cur_master &&
+	    dpu_enc->cur_master->intf_mode == INTF_MODE_CMD)
+		timeout_ms = max(timeout_ms, (unsigned long)KICKOFF_TIMEOUT_MS);
 
 	atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
 	mod_timer(&dpu_enc->frame_done_timer,
@@ -2177,8 +2365,8 @@ static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
 {
 	int i, num_lm;
 	struct dpu_global_state *global_state;
-	struct dpu_hw_blk *hw_lm[2];
-	struct dpu_hw_mixer *hw_mixer[2];
+	struct dpu_hw_blk *hw_lm[MAX_CHANNELS_PER_ENC];
+	struct dpu_hw_mixer *hw_mixer[MAX_CHANNELS_PER_ENC];
 	struct dpu_hw_ctl *ctl = phys_enc->hw_ctl;
 
 	/* reset all mixers for this encoder */
@@ -2735,7 +2923,25 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 	dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
 }
 
+static enum drm_mode_status dpu_encoder_mode_valid(struct drm_encoder *drm_enc,
+						   const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+	struct dpu_kms *dpu_kms = to_dpu_kms(priv->kms);
+	u32 num_lm;
+
+	num_lm = dpu_crtc_max_mixers(dpu_kms, dpu_enc->num_phys_encs,
+				     !!dpu_encoder_get_dsc_config(drm_enc));
+
+	if (!dpu_crtc_mixers_fit(dpu_kms, mode, num_lm))
+		return MODE_CLOCK_HIGH;
+
+	return MODE_OK;
+}
+
 static const struct drm_encoder_helper_funcs dpu_encoder_helper_funcs = {
+	.mode_valid = dpu_encoder_mode_valid,
 	.atomic_mode_set = dpu_encoder_virt_atomic_mode_set,
 	.atomic_disable = dpu_encoder_virt_atomic_disable,
 	.atomic_enable = dpu_encoder_virt_atomic_enable,

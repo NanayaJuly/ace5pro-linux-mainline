@@ -1030,14 +1030,22 @@ static bool a6xx_ucode_check_version(struct a6xx_gpu *a6xx_gpu,
 			"a630 SQE ucode is too old. Have version %x need at least %x\n",
 			buf[0] & 0xfff, 0x190);
 	} else if (!strcmp(sqe_name, "a650_sqe.fw")) {
-		if ((buf[0] & 0xfff) >= 0x095) {
+		/*
+		 * The Pixel 5a (a620) ships the a650 SQE ucode at version
+		 * v93, which runs on the a620. The v95 requirement is for the
+		 * a650 family; accepting v93 for the a620 keeps the stock
+		 * firmware booting.
+		 */
+		unsigned int min_version = adreno_is_a620(adreno_gpu) ? 0x093 : 0x095;
+
+		if ((buf[0] & 0xfff) >= min_version) {
 			ret = true;
 			goto out;
 		}
 
 		DRM_DEV_ERROR(&gpu->pdev->dev,
 			"a650 SQE ucode is too old. Have version %x need at least %x\n",
-			buf[0] & 0xfff, 0x095);
+			buf[0] & 0xfff, min_version);
 	} else if (!strcmp(sqe_name, "a660_sqe.fw")) {
 		ret = true;
 	} else {
@@ -2147,9 +2155,26 @@ static int a6xx_gmu_pm_resume(struct msm_gpu *gpu)
 
 	mutex_lock(&a6xx_gpu->gmu.lock);
 	ret = a6xx_gmu_resume(a6xx_gpu);
+	if (!ret && a6xx_gpu->gmu.hung) {
+		/*
+		 * A840's GMU fails the DCVS calibration of the first GPU level
+		 * it is asked for when msm's first open brings it up, and then
+		 * stops answering. Booting it again in the same open fails the
+		 * same way, however long the GPU is powered down in between;
+		 * the next open succeeds. Leave the GMU hung so that hw_init
+		 * gives up at once and the next open loads the GPU.
+		 */
+		dev_warn(a6xx_gpu->gmu.dev,
+			 "GMU failed while coming up; the GPU comes up on the next open\n");
+	}
 	mutex_unlock(&a6xx_gpu->gmu.lock);
 	if (ret)
 		return ret;
+
+	if (a6xx_gpu->irq_quiesced) {
+		enable_irq(gpu->irq);
+		a6xx_gpu->irq_quiesced = false;
+	}
 
 	msm_devfreq_resume(gpu);
 
@@ -2239,6 +2264,25 @@ static int a6xx_gmu_pm_suspend(struct msm_gpu *gpu)
 	msm_devfreq_suspend(gpu);
 
 	mutex_lock(&a6xx_gpu->gmu.lock);
+	if (adreno_is_a8xx(adreno_gpu)) {
+		/*
+		 * The A8xx GMU firmware only collapses to the inter-frame
+		 * idle level once the command processor is quiescent, so
+		 * stop the GPU before waiting, as kgsl does before the
+		 * GMU power off on the same silicon: disable the
+		 * interrupt (the last completion's handler would
+		 * otherwise write GPU registers while the GMU is
+		 * deciding whether the GPU is idle) and drain the CP's
+		 * memory bus traffic. Drain without latching the GX-side
+		 * halt: kgsl's gen8 slumber path only ever halts the
+		 * client and arbiter halves, and a latched GX halt holds
+		 * the GMU's own AHB writes, raising spurious fence error
+		 * interrupts on the reinit.
+		 */
+		disable_irq(gpu->irq);
+		a6xx_gpu->irq_quiesced = true;
+		adreno_gpu->funcs->bus_halt(adreno_gpu, false);
+	}
 	ret = a6xx_gmu_stop(a6xx_gpu);
 	mutex_unlock(&a6xx_gpu->gmu.lock);
 	if (ret)
@@ -2328,8 +2372,6 @@ static void a6xx_destroy(struct msm_gpu *gpu)
 	}
 
 	a6xx_llc_slices_destroy(a6xx_gpu);
-
-	a6xx_gmu_remove(a6xx_gpu);
 
 	adreno_gpu_cleanup(adreno_gpu);
 
@@ -2707,7 +2749,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 		gpu->num_perfcntr_groups = a8xx_num_perfcntr_groups;
 	}
 
-	mutex_init(&a6xx_gpu->gmu.lock);
 	spin_lock_init(&a6xx_gpu->aperture_lock);
 
 	adreno_gpu->registers = NULL;
@@ -2715,10 +2756,9 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	/* Check if there is a GMU phandle and set it up */
 	struct device_node *node __free(device_node) =
 		of_parse_phandle(pdev->dev.of_node, "qcom,gmu", 0);
-	/* FIXME: How do we gracefully handle this? */
-	BUG_ON(!node);
-
-	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node, "qcom,adreno-gmu-wrapper");
+	WARN_ON(!node);
+	adreno_gpu->gmu_is_wrapper = of_device_is_compatible(node,
+							     "qcom,adreno-gmu-wrapper");
 
 	adreno_gpu->base.hw_apriv =
 		!!(info->quirks & ADRENO_QUIRK_HAS_HW_APRIV);
@@ -2770,15 +2810,6 @@ static struct msm_gpu *a6xx_gpu_init(struct drm_device *dev)
 	 */
 	if (adreno_is_a618(adreno_gpu) || adreno_is_7c3(adreno_gpu))
 		priv->gpu_clamp_to_idle = true;
-
-	if (adreno_has_gmu_wrapper(adreno_gpu) || adreno_has_rgmu(adreno_gpu))
-		ret = a6xx_gmu_wrapper_init(a6xx_gpu, node);
-	else
-		ret = a6xx_gmu_init(a6xx_gpu, node);
-	if (ret) {
-		a6xx_destroy(&(a6xx_gpu->base.base));
-		return ERR_PTR(ret);
-	}
 
 	adreno_gpu->uche_trap_base = 0x1fffffffff000ull;
 

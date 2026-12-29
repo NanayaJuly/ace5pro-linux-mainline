@@ -300,9 +300,19 @@ void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi
 bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi);
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
 bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi);
+bool msm_dsi_boot_stream(struct msm_dsi *msm_dsi);
 bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi);
+unsigned long msm_dsi_cmd_pixel_rate(struct msm_dsi *msm_dsi,
+				     const struct drm_display_mode *mode);
 struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi);
 const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi);
+bool msm_dsi_can_set_refresh(struct msm_dsi *msm_dsi,
+			     const struct drm_display_mode *old,
+			     const struct drm_display_mode *new);
+int msm_dsi_set_refresh(struct msm_dsi *msm_dsi,
+			const struct drm_display_mode *mode);
+void msm_dsi_refresh_done(struct msm_dsi *msm_dsi);
+void msm_dsi_setup_avr(struct msm_dsi *msm_dsi, bool enable);
 #else
 static inline void __init msm_dsi_register(void)
 {
@@ -331,9 +341,19 @@ static inline bool msm_dsi_is_master_dsi(struct msm_dsi *msm_dsi)
 {
 	return false;
 }
+static inline bool msm_dsi_boot_stream(struct msm_dsi *msm_dsi)
+{
+	return false;
+}
 static inline bool msm_dsi_wide_bus_enabled(struct msm_dsi *msm_dsi)
 {
 	return false;
+}
+
+static inline unsigned long msm_dsi_cmd_pixel_rate(struct msm_dsi *msm_dsi,
+						   const struct drm_display_mode *mode)
+{
+	return 0;
 }
 
 static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_dsi)
@@ -344,6 +364,26 @@ static inline struct drm_dsc_config *msm_dsi_get_dsc_config(struct msm_dsi *msm_
 static inline const char *msm_dsi_get_te_source(struct msm_dsi *msm_dsi)
 {
 	return NULL;
+}
+
+static inline bool msm_dsi_can_set_refresh(struct msm_dsi *msm_dsi,
+					   const struct drm_display_mode *old,
+					   const struct drm_display_mode *new)
+{
+	return false;
+}
+
+static inline int msm_dsi_set_refresh(struct msm_dsi *msm_dsi,
+				      const struct drm_display_mode *mode)
+{
+	return -ENODEV;
+}
+
+static inline void msm_dsi_refresh_done(struct msm_dsi *msm_dsi)
+{
+}
+static inline void msm_dsi_setup_avr(struct msm_dsi *msm_dsi, bool enable)
+{
 }
 #endif
 
@@ -421,10 +461,14 @@ static inline void msm_dpu_unregister(void) {}
 void msm_mdss_register(void);
 void msm_mdss_unregister(void);
 int msm_count_mdss(void);
+void msm_mdss_takeover(struct device *dev);
+bool msm_mdss_boot_display(struct device *dev);
 #else
 static inline void msm_mdss_register(void) {}
 static inline void msm_mdss_unregister(void) {}
 static inline int msm_count_mdss(void) { return 0; }
+static inline void msm_mdss_takeover(struct device *dev) {}
+static inline bool msm_mdss_boot_display(struct device *dev) { return false; }
 #endif
 
 #ifdef CONFIG_DEBUG_FS
@@ -524,14 +568,15 @@ static inline unsigned long timeout_to_jiffies(const ktime_t *timeout)
 
 extern const struct component_master_ops msm_drm_ops;
 
+struct msm_drm_private *msm_drm_get_priv(struct device *dev);
+
 int msm_kms_pm_prepare(struct device *dev);
 void msm_kms_pm_complete(struct device *dev);
 
-int msm_gpu_probe(struct platform_device *pdev,
-		  const struct component_ops *ops);
-void msm_gpu_remove(struct platform_device *pdev,
-		    const struct component_ops *ops);
+int msm_gpu_probe(struct platform_device *pdev);
+void msm_gpu_remove(struct platform_device *pdev);
 int msm_drv_probe(struct device *dev,
+	struct device_node *gpu_np,
 	int (*kms_init)(struct drm_device *dev),
 	struct msm_kms *kms);
 void msm_kms_shutdown(struct platform_device *pdev);

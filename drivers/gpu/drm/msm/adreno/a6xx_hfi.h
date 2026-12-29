@@ -54,6 +54,9 @@ struct a6xx_hfi_queue {
 /* THis is the incoming response queue from the GMU */
 #define HFI_RESPONSE_QUEUE 1
 
+/* Newer GMU firmware reports its own errors on this one */
+#define HFI_DEBUG_QUEUE 2
+
 #define HFI_HEADER_ID(msg) ((msg) & 0xff)
 #define HFI_HEADER_SIZE(msg) (((msg) >> 8) & 0xff)
 #define HFI_HEADER_SEQNUM(msg) (((msg) >> 20) & 0xfff)
@@ -200,6 +203,18 @@ struct a6xx_hfi_clx_table_v2_cmd {
 	u32 version;
 	struct a6xx_hfi_clx_domain_v2 domain[MAX_CLX_DOMAINS];
 } __packed;
+
+#define HFI_H2F_MSG_SET_VALUE 13
+
+struct a6xx_hfi_set_value {
+	u32 header;
+	u32 type;
+	u32 subtype;
+	u32 data;
+} __packed;
+
+#define HFI_VALUE_LOG_EVENT_ON		112
+#define HFI_EVENT_PWR_ACD_THROTTLE_PROF	44
 
 #define HFI_H2F_MSG_START 10
 

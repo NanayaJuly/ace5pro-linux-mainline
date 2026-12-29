@@ -20,6 +20,9 @@ static const char * const a6xx_hfi_msg_id[] = {
 	HFI_MSG_ID(HFI_H2F_MSG_BW_TABLE),
 	HFI_MSG_ID(HFI_H2F_MSG_PERF_TABLE),
 	HFI_MSG_ID(HFI_H2F_MSG_TEST),
+	HFI_MSG_ID(HFI_H2F_MSG_ACD),
+	HFI_MSG_ID(HFI_H2F_MSG_CLX_TBL),
+	HFI_MSG_ID(HFI_H2F_MSG_SET_VALUE),
 	HFI_MSG_ID(HFI_H2F_MSG_START),
 	HFI_MSG_ID(HFI_H2F_FEATURE_CTRL),
 	HFI_MSG_ID(HFI_H2F_MSG_CORE_FW_START),
@@ -108,6 +111,41 @@ static int a6xx_hfi_queue_write(struct a6xx_gmu *gmu,
 	return 0;
 }
 
+static bool a6xx_hfi_debug_pending(struct a6xx_gmu *gmu)
+{
+	struct a6xx_hfi_queue_header *header = gmu->queues[HFI_DEBUG_QUEUE].header;
+
+	return header && READ_ONCE(header->read_index) != READ_ONCE(header->write_index);
+}
+
+/*
+ * Newer GMU firmware (A840's gen80200) posts its errors on the debug queue
+ * and then stops answering: code, line and the name of the function that
+ * failed. Log them and mark the GMU hung, so it is forced off.
+ */
+static bool a6xx_hfi_read_debug_queue(struct a6xx_gmu *gmu)
+{
+	u32 msg[256];
+	bool error = false;
+	int dwords;
+
+	while ((dwords = a6xx_hfi_queue_read(gmu, &gmu->queues[HFI_DEBUG_QUEUE],
+					     msg, ARRAY_SIZE(msg))) > 0) {
+		if (HFI_HEADER_ID(msg[0]) != HFI_F2H_MSG_ERROR || dwords < 2)
+			continue;
+
+		DRM_DEV_ERROR(gmu->dev, "GMU error %u at line %u in %.*s\n",
+			      msg[1] >> 16, msg[1] & 0xffff,
+			      (int)min_t(int, (dwords - 2) * 4, 64), (char *)&msg[2]);
+		error = true;
+	}
+
+	if (error)
+		gmu->hung = true;
+
+	return error;
+}
+
 static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seqnum)
 {
 	int ret;
@@ -115,9 +153,19 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 
 	do {
-		/* Wait for a response */
+		/* Wait for a response, or for an error from the GMU */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ, 100, 1000000);
+			(val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ) ||
+			a6xx_hfi_debug_pending(gmu), 100, 1000000);
+
+		if (!ret && !(val & A6XX_GMU_GMU2HOST_INTR_INFO_MSGQ)) {
+			if (a6xx_hfi_read_debug_queue(gmu)) {
+				DRM_DEV_ERROR(gmu->dev, "Message %s id %d failed in the GMU\n",
+					      a6xx_hfi_msg_id[id], seqnum);
+				return -EIO;
+			}
+			continue;
+		}
 
 		if (!ret)
 			break;
@@ -129,7 +177,8 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 		 * pending faults from the GPU and we are taking a devcoredump.
 		 * Wait until the MMU is resumed and try again.
 		 */
-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+		if (!a6xx_gmu_wait_fault_coredump(a6xx_gpu))
+			break;
 	} while (true);
 
 	if (ret) {
@@ -553,6 +602,37 @@ static void a650_build_bw_table(struct a6xx_hfi_msg_bw_table *msg)
 	msg->cnoc_cmds_data[1][0] =  0x60000001;
 }
 
+static void a620_build_bw_table(struct a6xx_hfi_msg_bw_table *msg)
+{
+	/*
+	 * Send a single "off" entry just to get things running
+	 * TODO: bus scaling
+	 */
+	msg->bw_level_num = 1;
+
+	msg->ddr_cmds_num = 3;
+	msg->ddr_wait_bitmask = 0x01;
+
+	msg->ddr_cmds_addrs[0] = cmd_db_read_addr("MC0");
+	msg->ddr_cmds_addrs[1] = cmd_db_read_addr("SH0");
+	msg->ddr_cmds_addrs[2] = cmd_db_read_addr("ACV");
+
+	msg->ddr_cmds_data[0][0] =  0x40000000;
+	msg->ddr_cmds_data[0][1] =  0x40000000;
+	msg->ddr_cmds_data[0][2] =  0x40000000;
+
+	/*
+	 * These are the CX (CNOC) votes - these are used by the GMU but the
+	 * votes are known and fixed for the target
+	 */
+	msg->cnoc_cmds_num = 1;
+	msg->cnoc_wait_bitmask = 0x01;
+
+	msg->cnoc_cmds_addrs[0] = cmd_db_read_addr("CN0");
+	msg->cnoc_cmds_data[0][0] =  0x40000000;
+	msg->cnoc_cmds_data[1][0] =  0x60000001;
+}
+
 static void a690_build_bw_table(struct a6xx_hfi_msg_bw_table *msg)
 {
 	/*
@@ -818,6 +898,8 @@ static int a6xx_hfi_send_bw_table(struct a6xx_gmu *gmu)
 		a619_build_bw_table(msg);
 	else if (adreno_is_a640_family(adreno_gpu))
 		a640_build_bw_table(msg);
+	else if (adreno_is_a620(adreno_gpu))
+		a620_build_bw_table(msg);
 	else if (adreno_is_a650(adreno_gpu))
 		a650_build_bw_table(msg);
 	else if (adreno_is_7c3(adreno_gpu))
@@ -927,16 +1009,38 @@ static int a6xx_hfi_enable_iff_pclx(struct a6xx_gmu *gmu, const struct a6xx_limi
 	return ret;
 }
 
-static int a6xx_hfi_enable_clx(struct a6xx_gmu *gmu)
+/*
+ * What stock sends on A840 after the ACD table, in its order: ACD's
+ * throttle event log, BCL, CLX and the IFF/PCLX limits.
+ */
+static int a6xx_hfi_enable_limits(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
-	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
-	const struct a6xx_info *info = adreno_gpu->info->a6xx;
-	struct a6xx_hfi_clx_table_v2_cmd cmd = { 0 };
+	const struct a6xx_info *info = a6xx_gpu->base.info->a6xx;
+	struct a6xx_hfi_clx_table_v2_cmd cmd;
 	int ret;
 
 	if (!info->clx_tbl)
 		return 0;
+
+	if (gmu->acd_table.enable_by_level) {
+		struct a6xx_hfi_set_value msg = {
+			.type = HFI_VALUE_LOG_EVENT_ON,
+			.subtype = HFI_EVENT_PWR_ACD_THROTTLE_PROF,
+		};
+
+		ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_SET_VALUE, &msg, sizeof(msg), NULL, 0);
+		if (ret)
+			DRM_DEV_ERROR(gmu->dev, "Unable to log ACD throttling (%d)\n", ret);
+	}
+
+	if (info->bcl_data) {
+		ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_BCL, 1, info->bcl_data);
+		if (ret) {
+			DRM_DEV_ERROR(gmu->dev, "Unable to enable BCL (%d)\n", ret);
+			return ret;
+		}
+	}
 
 	ret = a6xx_hfi_feature_ctrl_msg(gmu, HFI_FEATURE_CLX, 1, 0);
 	if (ret) {
@@ -944,11 +1048,10 @@ static int a6xx_hfi_enable_clx(struct a6xx_gmu *gmu)
 		return ret;
 	}
 
-	memcpy(&cmd, info->clx_tbl, sizeof(cmd));
-
+	cmd = *info->clx_tbl;
 	ret = a6xx_hfi_send_msg(gmu, HFI_H2F_MSG_CLX_TBL, &cmd, sizeof(cmd), NULL, 0);
 	if (ret) {
-		DRM_DEV_ERROR(gmu->dev, "Unable to send CLX table (%d)\n", ret);
+		DRM_DEV_ERROR(gmu->dev, "Unable to send the CLX table (%d)\n", ret);
 		return ret;
 	}
 
@@ -1077,7 +1180,7 @@ int a6xx_hfi_start(struct a6xx_gmu *gmu, int boot_state)
 	if (ret)
 		return ret;
 
-	ret = a6xx_hfi_enable_clx(gmu);
+	ret = a6xx_hfi_enable_limits(gmu);
 	if (ret)
 		return ret;
 

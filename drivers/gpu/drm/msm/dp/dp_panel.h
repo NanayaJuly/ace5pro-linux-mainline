@@ -99,10 +99,13 @@ static inline bool is_lane_count_valid(u32 lane_count)
 		lane_count == 4);
 }
 
+struct phy;
+
 u32 msm_dp_stream_reg(enum msm_dp_stream_id id, u32 reg);
 
 struct msm_dp_panel *msm_dp_panel_get(struct device *dev, struct drm_dp_aux *aux,
 			      struct msm_dp_link *link,
+			      struct phy *phy,
 			      void __iomem *link_base,
 			      void __iomem *mst2link_base,
 			      void __iomem *mst3link_base,
