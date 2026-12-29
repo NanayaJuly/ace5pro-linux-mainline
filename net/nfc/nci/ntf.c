@@ -967,20 +967,31 @@ static int nci_nfcee_discover_ntf_packet(struct nci_dev *ndev,
 					 const struct sk_buff *skb)
 {
 	u8 status = NCI_STATUS_OK;
-	const struct nci_nfcee_discover_ntf *nfcee_ntf;
+	u8 nfcee_id, num_protocols, i;
+	bool hci_access = false;
 
-	if (skb->len < sizeof(struct nci_nfcee_discover_ntf))
+	if (skb->len < 3)
 		return -EINVAL;
 
-	nfcee_ntf = (struct nci_nfcee_discover_ntf *)skb->data;
+	nfcee_id = skb->data[0];
+	num_protocols = skb->data[2];
+	if (skb->len < 3 + num_protocols)
+		return -EINVAL;
+
+	for (i = 0; i < num_protocols; i++) {
+		if (skb->data[3 + i] == NCI_NFCEE_INTERFACE_HCI_ACCESS)
+			hci_access = true;
+	}
 
 	/* NFCForum NCI 9.2.1 HCI Network Specific Handling
 	 * If the NFCC supports the HCI Network, it SHALL return one,
 	 * and only one, NFCEE_DISCOVER_NTF with a Protocol type of
 	 * “HCI Access”, even if the HCI Network contains multiple NFCEEs.
 	 */
-	ndev->hci_dev->nfcee_id = nfcee_ntf->nfcee_id;
-	ndev->cur_params.id = nfcee_ntf->nfcee_id;
+	if (hci_access) {
+		ndev->hci_dev->nfcee_id = nfcee_id;
+		ndev->cur_params.id = nfcee_id;
+	}
 
 	nci_req_complete(ndev, status);
 
