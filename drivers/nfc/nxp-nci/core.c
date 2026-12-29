@@ -259,7 +259,11 @@ static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
 			apdu = true;
 	}
 
-	if (status != NCI_STATUS_OK || !apdu)
+	pr_debug("NFCEE id %u status 0x%x protocols %u apdu %d\n",
+		 nfcee_id, status, num_protocols, apdu);
+
+	/* 0: disabled, 1: enabled; 2 and above: not present/failed. */
+	if (status > 1 || !apdu)
 		return 0;
 
 	if (nfcee_id == NXP_NCI_NFCEE_ESE_ID) {
