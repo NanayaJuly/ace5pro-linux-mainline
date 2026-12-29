@@ -17,7 +17,9 @@
 #include "q6dsp-common.h"
 #include "audioreach.h"
 #include "q6apm.h"
+#include "q6bt-cp.h"
 #include "q6prm.h"
+#include "q6apm-voice-backend.h"
 
 #define AUDIOREACH_BE_PCM_BASE	16
 
@@ -173,11 +175,16 @@ static int q6dma_hw_params(struct snd_pcm_substream *substream,
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct audioreach_module_config *cfg = &dai_data->module_config[dai->id];
 	int channels = hw_param_interval_c(params, SNDRV_PCM_HW_PARAM_CHANNELS)->max;
+	int i;
 
 	cfg->bit_width = params_width(params);
 	cfg->sample_rate = params_rate(params);
 	cfg->num_channels = channels;
+	memset(cfg->channel_map, 0, sizeof(cfg->channel_map));
 	audioreach_set_default_channel_mapping(cfg->channel_map, channels);
+	for (i = 0; i < channels && i < AR_PCM_MAX_NUM_CHANNEL; i++)
+		if (!cfg->channel_map[i])
+			cfg->channel_map[i] = i + 1;
 
 	return 0;
 }
@@ -186,6 +193,9 @@ static void q6apm_lpass_dai_shutdown(struct snd_pcm_substream *substream, struct
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int rc;
+
+	if (q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream)))
+		return;
 
 	if (dai_data->is_port_started[dai->id]) {
 		rc = q6apm_graph_stop(dai_data->graph[dai->id]);
@@ -205,6 +215,9 @@ static int q6apm_lpass_dai_trigger(struct snd_pcm_substream *substream, int cmd,
 {
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	int ret = 0;
+
+	if (q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream)))
+		return 0;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -233,6 +246,9 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	int graph_id = dai->id;
 	int rc;
 
+	if (q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream)))
+		return 0;
+
 	if (dai_data->is_port_started[dai->id]) {
 		q6apm_graph_stop(dai_data->graph[dai->id]);
 		dai_data->is_port_started[dai->id] = false;
@@ -254,6 +270,19 @@ static int q6apm_lpass_dai_prepare(struct snd_pcm_substream *substream, struct s
 	}
 
 	cfg->direction = substream->stream;
+	if (dai->id == SLIMBUS_6_RX || dai->id == SLIMBUS_6_TX) {
+		u8 dir_id = (dai->id == SLIMBUS_6_RX) ?
+			    Q6BT_CP_STREAM_SCO_RX : Q6BT_CP_STREAM_SCO_TX;
+		u8 codec_id = (cfg->sample_rate >= 16000) ?
+			      Q6BT_CP_CODEC_MSBC_AAC : Q6BT_CP_CODEC_CVSD_SBC;
+
+		rc = q6bt_cp_prepare_stream(dir_id, cfg->sample_rate, codec_id, true);
+		if (rc) {
+			dev_err(dai->dev, "Failed to configure bt_cp_ctrl (%d)\n", rc);
+			goto err;
+		}
+	}
+
 	rc = q6apm_graph_media_format_pcm(dai_data->graph[dai->id], cfg);
 	if (rc) {
 		dev_err(dai->dev, "Failed to set media format %d\n", rc);
@@ -279,6 +308,9 @@ static int q6apm_lpass_dai_startup(struct snd_pcm_substream *substream, struct s
 	struct q6apm_lpass_dai_data *dai_data = dev_get_drvdata(dai->dev);
 	struct q6apm_graph *graph;
 	int graph_id = dai->id;
+
+	if (q6apm_voice_backend_link(snd_soc_substream_to_rtd(substream)))
+		return 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE) {
 		graph = q6apm_graph_open(dai->dev, NULL, dai->dev, graph_id, substream->stream);
@@ -435,6 +467,14 @@ static const struct snd_soc_dai_ops q6hdmi_ops = {
 	.trigger	= q6apm_lpass_dai_trigger,
 };
 
+static const struct snd_soc_dai_ops q6slim_ops = {
+	.prepare	= q6apm_lpass_dai_prepare,
+	.startup	= q6apm_lpass_dai_startup,
+	.shutdown	= q6apm_lpass_dai_shutdown,
+	.hw_params	= q6dma_hw_params,
+	.trigger	= q6apm_lpass_dai_trigger,
+};
+
 static const struct snd_soc_dai_ops q6tdm_ops = {
 	.prepare	= q6apm_lpass_dai_prepare,
 	.startup	= q6apm_lpass_dai_startup,
@@ -540,6 +580,7 @@ static int q6apm_lpass_dai_dev_probe(struct platform_device *pdev)
 	cfg.q6i2s_ops = &q6i2s_ops;
 	cfg.q6dma_ops = &q6dma_ops;
 	cfg.q6hdmi_ops = &q6hdmi_ops;
+	cfg.q6slim_ops = &q6slim_ops;
 	cfg.q6tdm_ops = &q6tdm_ops;
 	dais = q6dsp_audio_ports_set_config(dev, &cfg, &num_dais);
 

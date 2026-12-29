@@ -2,6 +2,7 @@
 // Copyright (c) 2022, Linaro Limited
 
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/cleanup.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -16,6 +17,7 @@
 #include "qdsp6/q6apm.h"
 #include "qdsp6/q6prm.h"
 #include "qdsp6/q6dsp-common.h"
+#include "qdsp6/q6apm-voice-backend.h"
 #include "common.h"
 #include "sdw.h"
 
@@ -29,6 +31,27 @@
 #define ADAU1977_SYSCLK 0
 #define ADAU1977_SYSCLK_SRC_MCLK 0
 #define ADAU1977_SYSCLK_SRC_LRCLK 1
+
+static int sc8280xp_parse_sample_format(const char *name)
+{
+	static const struct {
+		const char *name;
+		snd_pcm_format_t format;
+	} formats[] = {
+		{ "s8", SNDRV_PCM_FORMAT_S8 },
+		{ "s16_le", SNDRV_PCM_FORMAT_S16_LE },
+		{ "s24_le", SNDRV_PCM_FORMAT_S24_LE },
+		{ "s24_3le", SNDRV_PCM_FORMAT_S24_3LE },
+		{ "s32_le", SNDRV_PCM_FORMAT_S32_LE },
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(formats); i++)
+		if (!strcmp(name, formats[i].name))
+			return formats[i].format;
+
+	return -EINVAL;
+}
 
 static struct snd_soc_dapm_widget sc8280xp_dapm_widgets[] = {
 	SND_SOC_DAPM_HP("Headphone Jack", NULL),
@@ -91,6 +114,8 @@ struct qcom_snd_soc_common {
 	const struct snd_kcontrol_new *controls;
 	int num_controls;
 	unsigned int codec_dai_fmt;
+	/* codec format on TDM links; codec_dai_fmt when 0 */
+	unsigned int tdm_codec_dai_fmt;
 	bool codec_sysclk_set;
 	bool mi2s_mclk_enable;
 	bool mi2s_bclk_enable;
@@ -157,6 +182,9 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	struct snd_soc_dai *codec_dai;
 	struct qcom_snd_tdm_slot_cfg cpu_cfg;
 	struct qcom_snd_tdm_slot_cfg codec_cfg;
+	unsigned int codec_fmt = data->priv->tdm_codec_dai_fmt ?: data->priv->codec_dai_fmt;
+	struct device_node *link_np __free(device_node) = qcom_snd_get_link_node(rtd);
+	struct device_node *codec_np __free(device_node) = NULL;
 	bool codec_sysclk_set = data->priv->codec_sysclk_set;
 	bool mi2s_bclk_enable = data->priv->mi2s_bclk_enable;
 	int bclk_freq;
@@ -180,10 +208,18 @@ static int sc8280xp_tdm_hw_params(struct snd_pcm_substream *substream,
 	if (ret && ret != -ENOTSUPP)
 		return ret;
 
-	if (data->priv->codec_dai_fmt) {
+	if (link_np)
+		codec_np = of_get_child_by_name(link_np, "codec");
+	if (codec_np && of_property_present(codec_np, "dai-format")) {
+		unsigned int dt_fmt = snd_soc_daifmt_parse_format(codec_np, NULL);
+
+		dt_fmt |= snd_soc_daifmt_parse_clock_provider_as_flag(codec_np, NULL);
+		codec_fmt = dt_fmt;
+	}
+
+	if (codec_fmt) {
 		for_each_rtd_codec_dais(rtd, i, codec_dai) {
-			ret = snd_soc_dai_set_fmt(codec_dai,
-						  data->priv->codec_dai_fmt);
+			ret = snd_soc_dai_set_fmt(codec_dai, codec_fmt);
 			if (ret && ret != -ENOTSUPP)
 				return ret;
 		}
@@ -293,16 +329,19 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 				     struct snd_pcm_hw_params *params)
 {
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
+	struct snd_soc_dai *codec_dai = snd_soc_rtd_to_codec(rtd, 0);
 	struct snd_interval *rate = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_RATE);
 	struct snd_interval *channels = hw_param_interval(params,
 					SNDRV_PCM_HW_PARAM_CHANNELS);
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
+	struct qcom_snd_tdm_slot_cfg cpu_cfg, codec_cfg;
+	unsigned int mask;
 
 	rate->min = rate->max = 48000;
-	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 	channels->min = 2;
 	channels->max = 2;
+	snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 	switch (cpu_dai->id) {
 	case TX_CODEC_DMA_TX_0:
 	case TX_CODEC_DMA_TX_1:
@@ -310,10 +349,62 @@ static int sc8280xp_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	case TX_CODEC_DMA_TX_3:
 		channels->min = 1;
 		break;
+	case VA_CODEC_DMA_TX_0:
+	case VA_CODEC_DMA_TX_1:
+	case VA_CODEC_DMA_TX_2:
+		rate->min = 16000;
+		rate->max = 48000;
+		channels->min = 1;
+		break;
+	case PRIMARY_MI2S_RX:
+	case SECONDARY_MI2S_RX:
+	case TERTIARY_MI2S_RX:
+	case QUATERNARY_MI2S_RX:
+		if (!(codec_dai->driver->playback.formats & SNDRV_PCM_FMTBIT_S16_LE)) {
+			snd_mask_none(fmt);
+			snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
+		}
+		break;
+	case PRIMARY_TDM_RX_0 ... QUINARY_TDM_TX_7:
+		/* one channel per active slot, a sample as wide as the slot */
+		if (qcom_snd_get_dai_tdm_slots(rtd, &cpu_cfg, &codec_cfg) ||
+		    !cpu_cfg.slots)
+			break;
+
+		mask = (cpu_dai->id & 0x1) ? cpu_cfg.tx_mask : cpu_cfg.rx_mask;
+		channels->min = channels->max = mask ? hweight32(mask) : cpu_cfg.slots;
+		if (cpu_cfg.slot_width == 32) {
+			snd_mask_none(fmt);
+			snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S32_LE);
+		}
+		break;
 	default:
 		break;
 	}
 
+	{
+		struct device_node *link_np __free(device_node) =
+			qcom_snd_get_link_node(rtd);
+		u32 val;
+		const char *sample_format;
+
+		if (!link_np)
+			return 0;
+
+		if (!of_property_read_u32(link_np, "convert-rate", &val))
+			rate->min = rate->max = val;
+		if (!of_property_read_u32(link_np, "convert-channels", &val))
+			channels->min = channels->max = val;
+		if (!of_property_read_string(link_np, "convert-sample-format",
+					     &sample_format)) {
+			int sample_fmt = sc8280xp_parse_sample_format(sample_format);
+
+			if (sample_fmt >= 0) {
+				snd_mask_none(fmt);
+				snd_mask_set_format(fmt, sample_fmt);
+			}
+		}
+	}
 
 	return 0;
 }
@@ -492,9 +583,23 @@ static void sc8280xp_snd_exit(struct snd_soc_pcm_runtime *rtd)
 	struct sc8280xp_snd_data *data = snd_soc_card_get_drvdata(rtd->card);
 	struct snd_soc_dai *cpu_dai = snd_soc_rtd_to_cpu(rtd, 0);
 	const struct sc8280xp_dai_data *dai_data;
+	bool headset;
+
+	switch (cpu_dai->id) {
+	case DISPLAY_PORT_RX_0:
+	case DISPLAY_PORT_RX_1 ... DISPLAY_PORT_RX_7:
+		return;
+	default:
+		break;
+	}
 
 	dai_data = sc8280xp_get_dai_data(data->priv, cpu_dai->id);
-	if (dai_data && dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC) {
+	if (dai_data)
+		headset = dai_data->jack_setup == SC8280XP_JACK_SETUP_CODEC;
+	else
+		headset = data->priv->wcd_jack;
+
+	if (headset) {
 		qcom_snd_headset_jack_cleanup(rtd);
 		data->jack_setup = false;
 	}
@@ -521,6 +626,148 @@ static void sc8280xp_add_be_ops(struct snd_soc_card *card)
 			link->ops = &sc8280xp_be_ops;
 		}
 	}
+}
+
+static void sc8280xp_put_voice_node(void *node)
+{
+	of_node_put(node);
+}
+
+/*
+ * Boards with a voice profile get two private links, copies of the
+ * physical backends its graphs use. The voice driver opens them to power
+ * codecs, clocks and SoundWire while the DSP moves the call audio.
+ */
+static int sc8280xp_add_voice_links(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *links, *rx = NULL, *tx = NULL;
+	struct snd_soc_dai_link_component *platform;
+	struct q6apm_voice_board board;
+	struct device_node *dais;
+	int i, ret, count = card->num_links;
+
+	if (q6apm_voice_board_load(card, &board))
+		return 0;
+	for (i = 0; i < count; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		if (link->no_pcm && link->id == board.rx_port)
+			rx = link;
+		else if (link->no_pcm && link->id == board.tx_port)
+			tx = link;
+	}
+	if (!rx || !tx)
+		return -EINVAL;
+	links = devm_kcalloc(card->dev, count + 2, sizeof(*links), GFP_KERNEL);
+	platform = devm_kcalloc(card->dev, 2, sizeof(*platform), GFP_KERNEL);
+	if (!links || !platform)
+		return -ENOMEM;
+	/* Frontends are loaded from topology, so no FE exists in the DT link array. */
+	dais = of_get_compatible_child(rx->platforms[0].of_node, "qcom,q6apm-dais");
+	if (!dais)
+		return -ENODEV;
+	ret = devm_add_action_or_reset(card->dev, sc8280xp_put_voice_node, dais);
+	if (ret)
+		return ret;
+	memcpy(links, card->dai_link, count * sizeof(*links));
+	for (i = 0; i < 2; i++) {
+		struct snd_soc_dai_link *link = &links[count + i];
+
+		*link = i ? *tx : *rx;
+		platform[i].of_node = dais;
+		link->platforms = &platform[i];
+		link->num_platforms = 1;
+		link->name = i ? Q6APM_VOICE_TX_LINK : Q6APM_VOICE_RX_LINK;
+		link->stream_name = link->name;
+		/* Leave topology PCM IDs 0..2 and BE base 16 untouched. */
+		link->id = 14 + i;
+		link->no_pcm = 0;
+		link->dynamic = 0;
+		link->playback_only = !i;
+		link->capture_only = i;
+		link->be_hw_params_fixup = NULL;
+	}
+	card->dai_link = links;
+	card->num_links = count + 2;
+	return 0;
+}
+
+static bool sc8280xp_va_link_has_lpi(struct snd_soc_card *card,
+				     const struct snd_soc_dai_link *va)
+{
+	struct of_phandle_args args;
+
+	if (!card->dev || !card->dev->of_node || !va->cpus || !va->num_cpus)
+		return false;
+
+	for_each_available_child_of_node_scoped(card->dev->of_node, np) {
+		struct device_node *cpu_np __free(device_node) =
+			of_get_child_by_name(np, "cpu");
+
+		if (!cpu_np)
+			continue;
+		if (of_parse_phandle_with_args(cpu_np, "sound-dai",
+					       "#sound-dai-cells", 0, &args))
+			continue;
+		if (args.np == va->cpus[0].of_node &&
+		    args.args_count == 1 && args.args[0] == va->id) {
+			of_node_put(args.np);
+			return of_property_read_bool(np, "qcom,lpi-capture");
+		}
+		of_node_put(args.np);
+	}
+
+	return false;
+}
+
+static int sc8280xp_add_lpi_link(struct snd_soc_card *card)
+{
+	struct snd_soc_dai_link *links, *va = NULL;
+	struct snd_soc_dai_link_component *platform;
+	struct device_node *dais;
+	int i, ret, count = card->num_links;
+
+	for (i = 0; i < count; i++) {
+		struct snd_soc_dai_link *link = &card->dai_link[i];
+
+		if (link->no_pcm && link->id == VA_CODEC_DMA_TX_0) {
+			va = link;
+			break;
+		}
+	}
+	if (!va || !sc8280xp_va_link_has_lpi(card, va))
+		return 0;
+
+	dais = of_get_compatible_child(va->platforms[0].of_node, "qcom,q6apm-dais");
+	if (!dais)
+		return 0;
+	ret = devm_add_action_or_reset(card->dev, sc8280xp_put_voice_node, dais);
+	if (ret)
+		return ret;
+
+	links = devm_kcalloc(card->dev, count + 1, sizeof(*links), GFP_KERNEL);
+	platform = devm_kzalloc(card->dev, sizeof(*platform), GFP_KERNEL);
+	if (!links || !platform)
+		return -ENOMEM;
+
+	memcpy(links, card->dai_link, count * sizeof(*links));
+	links[count] = *va;
+	platform->of_node = dais;
+	links[count].platforms = platform;
+	links[count].num_platforms = 1;
+	links[count].name = Q6APM_LPI_VA_LINK;
+	links[count].stream_name = Q6APM_LPI_VA_LINK;
+	/* Leave topology PCM IDs 0..7 and voice IDs 14..15 untouched. */
+	links[count].id = 13;
+	links[count].no_pcm = 0;
+	links[count].dynamic = 0;
+	links[count].playback_only = 0;
+	links[count].capture_only = 1;
+	links[count].be_hw_params_fixup = NULL;
+
+	card->dai_link = links;
+	card->num_links = count + 1;
+	return 0;
 }
 
 static const struct qcom_snd_soc_common monza_priv_data;
@@ -572,6 +819,12 @@ static int sc8280xp_platform_probe(struct platform_device *pdev)
 
 	card->driver_name = data->priv->driver_name;
 	sc8280xp_add_be_ops(card);
+	ret = sc8280xp_add_voice_links(card);
+	if (ret)
+		return ret;
+	ret = sc8280xp_add_lpi_link(card);
+	if (ret)
+		return ret;
 	return devm_snd_soc_register_card(dev, card);
 }
 
@@ -587,6 +840,7 @@ static const struct qcom_snd_soc_common eliza_priv_data = {
 	.driver_name = "eliza",
 	.dapm_widgets = sc8280xp_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.mi2s_bclk_enable = true,
 	.wcd_jack = true,
 };
 
@@ -603,6 +857,7 @@ static const struct qcom_snd_soc_common kaanapali_priv_data = {
 	.driver_name = "kaanapali",
 	.dapm_widgets = sc8280xp_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.mi2s_bclk_enable = true,
 	.wcd_jack = true,
 };
 
@@ -748,6 +1003,18 @@ static const struct qcom_snd_soc_common sm8750_priv_data = {
 	.driver_name = "sm8750",
 	.dapm_widgets = sc8280xp_dapm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(sc8280xp_dapm_widgets),
+	.mi2s_bclk_enable = true,
+	.codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+				SND_SOC_DAIFMT_NB_NF |
+				SND_SOC_DAIFMT_I2S,
+	/*
+	 * TDM amplifiers (the AW88261 of the OnePlus Pad 3) take the frame
+	 * MSB first from the frame sync, sampling on the inverted bit clock,
+	 * as their vendor tuning sets them up.
+	 */
+	.tdm_codec_dai_fmt = SND_SOC_DAIFMT_BC_FC |
+			     SND_SOC_DAIFMT_IB_NF |
+			     SND_SOC_DAIFMT_DSP_B,
 	.wcd_jack = true,
 };
 

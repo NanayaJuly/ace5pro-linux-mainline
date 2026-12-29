@@ -516,6 +516,17 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 	struct snd_soc_component *component = mbhc->component;
 	enum snd_jack_types jack_type;
 	bool detection_type;
+	int ret;
+
+	/* resume the codec and its SoundWire devices for the register access */
+	ret = pm_runtime_get_sync(component->dev);
+	if (ret < 0 && ret != -EACCES) {
+		dev_err_ratelimited(component->dev,
+				    "pm_runtime_get_sync failed in %s, ret %d\n",
+				    __func__, ret);
+		pm_runtime_put_noidle(component->dev);
+		return;
+	}
 
 	mutex_lock(&mbhc->lock);
 
@@ -579,6 +590,7 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 exit:
 	mbhc->in_swch_irq_handler = false;
 	mutex_unlock(&mbhc->lock);
+	pm_runtime_put_autosuspend(component->dev);
 }
 
 static irqreturn_t wcd_mbhc_mech_plug_detect_irq(int irq, void *data)
@@ -1151,7 +1163,7 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	enum wcd_mbhc_plug_type plug_type = MBHC_PLUG_TYPE_INVALID;
 	unsigned long timeout;
 	int pt_gnd_mic_swap_cnt = 0;
-	int output_mv, cross_conn, hs_threshold, try = 0, micbias_mv;
+	int output_mv, cross_conn = 0, hs_threshold, try = 0, micbias_mv;
 	bool is_spl_hs = false;
 	bool is_pa_on;
 	int ret;
@@ -1173,11 +1185,17 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 	/* Mask ADC COMPLETE interrupt */
 	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
 
-	/* Check for cross connection */
-	do {
-		cross_conn = wcd_check_cross_conn(mbhc);
-		try++;
-	} while (try < mbhc->swap_thr);
+	/*
+	 * Check for cross connection, only where the board can swap GND and
+	 * MIC: without a switch the verdict could only hide the plug, which
+	 * then reports nothing at all.
+	 */
+	if (mbhc->cfg->swap_gnd_mic) {
+		do {
+			cross_conn = wcd_check_cross_conn(mbhc);
+			try++;
+		} while (try < mbhc->swap_thr);
+	}
 
 	if (cross_conn > 0) {
 		plug_type = MBHC_PLUG_TYPE_GND_MIC_SWAP;
@@ -1240,7 +1258,8 @@ correct_plug_type:
 			}
 		}
 
-		if ((output_mv <= hs_threshold) && !is_pa_on) {
+		if ((output_mv <= hs_threshold) && !is_pa_on &&
+		    mbhc->cfg->swap_gnd_mic) {
 			/* Check for cross connection*/
 			cross_conn = wcd_check_cross_conn(mbhc);
 			if (cross_conn > 0) { /* cross-connection */
@@ -1445,8 +1464,24 @@ EXPORT_SYMBOL(wcd_mbhc_start);
 
 void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 {
+	/*
+	 * The card frees the jack once this returns, while the detection
+	 * interrupts stay requested until wcd_mbhc_deinit(). Report to no jack
+	 * from now on and wait for the work that may still hold the old one.
+	 */
+	mutex_lock(&mbhc->lock);
+	mbhc->jack = NULL;
+	mutex_unlock(&mbhc->lock);
+
+	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
+	cancel_delayed_work_sync(&mbhc->mbhc_btn_dwork);
+
+	mutex_lock(&mbhc->lock);
+	wcd_cancel_hs_detect_plug(mbhc, &mbhc->correct_plug_swch);
 	mbhc->current_plug = MBHC_PLUG_TYPE_NONE;
 	mbhc->hph_status = 0;
+	mutex_unlock(&mbhc->lock);
+
 	disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
 	disable_irq_nosync(mbhc->intr_ids->hph_right_ocp);
 }

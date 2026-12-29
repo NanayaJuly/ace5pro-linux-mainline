@@ -2,9 +2,12 @@
 // Copyright (c) 2018-2020, The Linux Foundation. All rights reserved.
 
 #include <linux/module.h>
+#include <linux/cleanup.h>
+#include <linux/mutex.h>
 #include <linux/init.h>
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/platform_device.h>
 #include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
@@ -31,6 +34,7 @@
 #define CDC_TX_TOP_CSR_TOP_CFG0		(0x0080)
 #define CDC_TX_TOP_CSR_ANC_CFG		(0x0084)
 #define CDC_TX_TOP_CSR_SWR_CTRL		(0x0088)
+#define CDC_TX_SWR_CTRL_AMIC_EN		BIT(0)
 #define CDC_TX_TOP_CSR_FREQ_MCLK	(0x0090)
 #define CDC_TX_TOP_CSR_DEBUG_BUS	(0x0094)
 #define CDC_TX_TOP_CSR_DEBUG_EN		(0x0098)
@@ -41,6 +45,8 @@
 #define CDC_TX_TOP_CSR_SWR_DMIC0_CTL	(0x00C0)
 /* Default divider for AMIC and DMIC clock: DIV2 */
 #define CDC_TX_SWR_MIC_CLK_DEFAULT	0
+#define CDC_TX_SWR_AMIC_CLK_SEL_MASK	GENMASK(3, 1)
+#define CDC_TX_SWR_AMIC_CLK_SEL_V2_0	0x6
 #define CDC_TX_SWR_DMIC_CLK_SEL_MASK	GENMASK(3, 1)
 #define CDC_TX_TOP_CSR_SWR_DMIC1_CTL	(0x00C4)
 #define CDC_TX_TOP_CSR_SWR_DMIC2_CTL	(0x00C8)
@@ -186,7 +192,8 @@
 #define CDC_TX7_TX_PATH_SEC4		(0x07A0)
 #define CDC_TX7_TX_PATH_SEC5		(0x07A4)
 #define CDC_TX7_TX_PATH_SEC6		(0x07A8)
-#define TX_MAX_OFFSET			(0x07A8)
+#define CDC_TXn_ADPT_CTRL(n)		(0x0800 + 0x80 * n)
+#define TX_MAX_OFFSET			(0x0B80)
 
 #define TX_MACRO_RATES (SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 |\
 			SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 |\
@@ -280,7 +287,16 @@ struct tx_macro {
 	struct clk *dcodec;
 	struct clk *fsgen;
 	struct clk_hw hw;
+	/* qcom,swr-wakeup-tcsr: lets the codec wake the stopped SoundWire bus */
+	struct regmap *swr_wake;
+	unsigned int swr_wake_reg;
+	unsigned int swr_wake_mask;
 	bool dec_active[NUM_DECIMATORS];
+	/* Decimators using the codec 2.0 AMIC enable: it is shared. */
+	unsigned long amic_users;
+	struct mutex mute_lock; /* Compose user, stream and startup gates with routes. */
+	unsigned long capture_mute;
+	unsigned long stream_mute;
 	int tx_mclk_users;
 	bool bcs_enable;
 	int dec_mode[NUM_DECIMATORS];
@@ -432,6 +448,14 @@ static struct reg_default tx_defaults[] = {
 	{ CDC_TX7_TX_PATH_SEC4, 0x20},
 	{ CDC_TX7_TX_PATH_SEC5, 0x00},
 	{ CDC_TX7_TX_PATH_SEC6, 0x00},
+	{ CDC_TXn_ADPT_CTRL(0), 0x51},
+	{ CDC_TXn_ADPT_CTRL(1), 0x51},
+	{ CDC_TXn_ADPT_CTRL(2), 0x51},
+	{ CDC_TXn_ADPT_CTRL(3), 0x51},
+	{ CDC_TXn_ADPT_CTRL(4), 0x51},
+	{ CDC_TXn_ADPT_CTRL(5), 0x51},
+	{ CDC_TXn_ADPT_CTRL(6), 0x51},
+	{ CDC_TXn_ADPT_CTRL(7), 0x51},
 };
 
 static bool tx_is_volatile_register(struct device *dev, unsigned int reg)
@@ -591,6 +615,14 @@ static bool tx_is_rw_register(struct device *dev, unsigned int reg)
 	case CDC_TX7_TX_PATH_SEC4:
 	case CDC_TX7_TX_PATH_SEC5:
 	case CDC_TX7_TX_PATH_SEC6:
+	case CDC_TXn_ADPT_CTRL(0):
+	case CDC_TXn_ADPT_CTRL(1):
+	case CDC_TXn_ADPT_CTRL(2):
+	case CDC_TXn_ADPT_CTRL(3):
+	case CDC_TXn_ADPT_CTRL(4):
+	case CDC_TXn_ADPT_CTRL(5):
+	case CDC_TXn_ADPT_CTRL(6):
+	case CDC_TXn_ADPT_CTRL(7):
 		return true;
 	}
 
@@ -717,6 +749,77 @@ static void tx_macro_tx_hpf_corner_freq_callback(struct work_struct *work)
 	}
 }
 
+/* Caller holds mute_lock; a shared decimator stays muted for either owner. */
+static int tx_macro_apply_mute(struct tx_macro *tx, unsigned int decimator)
+{
+	bool mute = !tx->dec_active[decimator];
+	unsigned long muted = tx->capture_mute | tx->stream_mute;
+	unsigned int dai;
+
+	for (dai = TX_MACRO_AIF1_CAP; dai <= TX_MACRO_AIF3_CAP; dai++)
+		if (test_bit(decimator, &tx->active_ch_mask[dai]) &&
+		    test_bit(dai, &muted))
+			mute = true;
+	return snd_soc_component_write_field(tx->component, CDC_TXn_TX_PATH_CTL(decimator),
+					     CDC_TXn_PGA_MUTE_MASK, mute);
+}
+
+static int tx_macro_apply_dai_mute(struct tx_macro *tx, unsigned int dai)
+{
+	unsigned int decimator;
+	int ret, first = 0;
+
+	for (decimator = 0; decimator < NUM_DECIMATORS; decimator++) {
+		if (!test_bit(decimator, &tx->active_ch_mask[dai]))
+			continue;
+		ret = tx_macro_apply_mute(tx, decimator);
+		if (ret < 0 && !first)
+			first = ret;
+	}
+	return first;
+}
+
+static int tx_macro_capture_switch_get(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc = (void *)kcontrol->private_value;
+
+	guard(mutex)(&tx->mute_lock);
+	ucontrol->value.integer.value[0] = !test_bit(mc->shift, &tx->capture_mute);
+	return 0;
+}
+
+static int tx_macro_capture_switch_put(struct snd_kcontrol *kcontrol,
+				       struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+	struct soc_mixer_control *mc = (void *)kcontrol->private_value;
+	long enabled = ucontrol->value.integer.value[0];
+	unsigned long previous;
+	int ret;
+
+	if (enabled != 0 && enabled != 1)
+		return -EINVAL;
+	guard(mutex)(&tx->mute_lock);
+	if (test_bit(mc->shift, &tx->capture_mute) == !enabled)
+		return 0;
+	previous = tx->capture_mute;
+	if (enabled)
+		clear_bit(mc->shift, &tx->capture_mute);
+	else
+		set_bit(mc->shift, &tx->capture_mute);
+	ret = tx_macro_apply_dai_mute(tx, mc->shift);
+	if (ret < 0) {
+		tx->capture_mute = previous;
+		tx_macro_apply_dai_mute(tx, mc->shift);
+		return ret;
+	}
+	return 1;
+}
+
 static void tx_macro_mute_update_callback(struct work_struct *work)
 {
 	struct tx_mute_work *tx_mute_dwork;
@@ -724,6 +827,7 @@ static void tx_macro_mute_update_callback(struct work_struct *work)
 	struct tx_macro *tx;
 	struct delayed_work *delayed_work;
 	u8 decimator;
+	int ret;
 
 	delayed_work = to_delayed_work(work);
 	tx_mute_dwork = container_of(delayed_work, struct tx_mute_work, dwork);
@@ -731,8 +835,11 @@ static void tx_macro_mute_update_callback(struct work_struct *work)
 	component = tx->component;
 	decimator = tx_mute_dwork->decimator;
 
-	snd_soc_component_write_field(component, CDC_TXn_TX_PATH_CTL(decimator),
-				      CDC_TXn_PGA_MUTE_MASK, 0x0);
+	guard(mutex)(&tx->mute_lock);
+	tx->dec_active[decimator] = true;
+	ret = tx_macro_apply_mute(tx, decimator);
+	if (ret < 0)
+		dev_err(component->dev, "TX decimator %u mute update failed: %d\n", decimator, ret);
 }
 
 static int tx_macro_mclk_event(struct snd_soc_dapm_widget *w,
@@ -868,6 +975,7 @@ static int tx_macro_tx_mixer_get(struct snd_kcontrol *kcontrol,
 	u32 dec_id = mc->shift;
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&tx->mute_lock);
 	if (test_bit(dec_id, &tx->active_ch_mask[dai_id]))
 		ucontrol->value.integer.value[0] = 1;
 	else
@@ -887,21 +995,25 @@ static int tx_macro_tx_mixer_put(struct snd_kcontrol *kcontrol,
 	u32 dec_id = mc->shift;
 	u32 enable = ucontrol->value.integer.value[0];
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+	int ret;
 
-	if (enable) {
-		if (tx->active_decimator[dai_id] == dec_id)
+	scoped_guard(mutex, &tx->mute_lock) {
+		if (!!test_bit(dec_id, &tx->active_ch_mask[dai_id]) == !!enable)
 			return 0;
-
-		set_bit(dec_id, &tx->active_ch_mask[dai_id]);
-		tx->active_ch_cnt[dai_id]++;
-		tx->active_decimator[dai_id] = dec_id;
-	} else {
-		if (tx->active_decimator[dai_id] == -1)
-			return 0;
-
-		tx->active_ch_cnt[dai_id]--;
-		clear_bit(dec_id, &tx->active_ch_mask[dai_id]);
-		tx->active_decimator[dai_id] = -1;
+		if (enable)
+			set_bit(dec_id, &tx->active_ch_mask[dai_id]);
+		else
+			clear_bit(dec_id, &tx->active_ch_mask[dai_id]);
+		ret = tx_macro_apply_mute(tx, dec_id);
+		if (ret < 0) {
+			if (enable)
+				clear_bit(dec_id, &tx->active_ch_mask[dai_id]);
+			else
+				set_bit(dec_id, &tx->active_ch_mask[dai_id]);
+			return ret;
+		}
+		tx->active_decimator[dai_id] = fls_long(tx->active_ch_mask[dai_id]) - 1;
+		tx->active_ch_cnt[dai_id] = hweight_long(tx->active_ch_mask[dai_id]);
 	}
 	snd_soc_dapm_mixer_update_power(widget->dapm, kcontrol, enable, update);
 
@@ -920,6 +1032,7 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 	u16 adc_mux_reg, adc_reg, adc_n, dmic;
 	u16 dmic_clk_reg;
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
+	int ret;
 
 	decimator = w->shift;
 	tx_vol_ctl_reg = CDC_TXn_TX_PATH_CTL(decimator);
@@ -941,16 +1054,50 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 				snd_soc_component_write_field(component, dmic_clk_reg,
 							CDC_TX_SWR_DMIC_CLK_SEL_MASK,
 							CDC_TX_SWR_MIC_CLK_DEFAULT);
+			} else if (lpass_macro_get_codec_version() ==
+				   LPASS_CODEC_VERSION_2_0) {
+				/*
+				 * LPASS codec 2.0 (SM7325) passes the analog
+				 * SoundWire mics to the decimators only with
+				 * this enable and AMIC clock select set; the
+				 * samples are zero otherwise. Downstream
+				 * bolero tx-macro does the same.
+				 */
+				set_bit(decimator, &tx->amic_users);
+				snd_soc_component_update_bits(component,
+							CDC_TX_TOP_CSR_SWR_CTRL,
+							CDC_TX_SWR_CTRL_AMIC_EN,
+							CDC_TX_SWR_CTRL_AMIC_EN);
+				snd_soc_component_write_field(component,
+							CDC_TX_TOP_CSR_SWR_AMIC0_CTL,
+							CDC_TX_SWR_AMIC_CLK_SEL_MASK,
+							CDC_TX_SWR_AMIC_CLK_SEL_V2_0);
+				snd_soc_component_write_field(component,
+							CDC_TX_TOP_CSR_SWR_AMIC1_CTL,
+							CDC_TX_SWR_AMIC_CLK_SEL_MASK,
+							CDC_TX_SWR_AMIC_CLK_SEL_V2_0);
 			}
 		}
 		snd_soc_component_write_field(component, dec_cfg_reg,
 					      CDC_TXn_ADC_MODE_MASK,
 					      tx->dec_mode[decimator]);
-		/* Enable TX PGA Mute */
-		snd_soc_component_write_field(component, tx_vol_ctl_reg,
-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+		scoped_guard(mutex, &tx->mute_lock) {
+			tx->dec_active[decimator] = false;
+			ret = tx_macro_apply_mute(tx, decimator);
+		}
+		if (ret < 0)
+			return ret;
 		break;
 	case SND_SOC_DAPM_POST_PMU:
+		/*
+		 * LPASS codec 2.8+ has an adaptive block per decimator that is
+		 * enabled out of reset. Without its board tuning it lifts the
+		 * recording's noise floor; disable it, as downstream does when
+		 * no tuning is given.
+		 */
+		if (lpass_macro_get_codec_version() >= LPASS_CODEC_VERSION_2_8)
+			snd_soc_component_write(component,
+						CDC_TXn_ADPT_CTRL(decimator), 0x00);
 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
 					     CDC_TXn_CLK_EN_MASK, 0x1);
 		if (!is_amic_enabled(component, tx, decimator)) {
@@ -1011,10 +1158,14 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 		}
 		break;
 	case SND_SOC_DAPM_PRE_PMD:
+		/* Join outside mute_lock: the worker takes it before applying the gate. */
+		cancel_delayed_work_sync(&tx->tx_mute_dwork[decimator].dwork);
+		scoped_guard(mutex, &tx->mute_lock) {
+			tx->dec_active[decimator] = false;
+			tx_macro_apply_mute(tx, decimator);
+		}
 		hpf_cut_off_freq =
 			tx->tx_hpf_work[decimator].hpf_cut_off_freq;
-		snd_soc_component_write_field(component, tx_vol_ctl_reg,
-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
 		if (cancel_delayed_work_sync(
 		    &tx->tx_hpf_work[decimator].dwork)) {
 			if (hpf_cut_off_freq != CF_MIN_3DB_150HZ) {
@@ -1046,15 +1197,17 @@ static int tx_macro_enable_dec(struct snd_soc_dapm_widget *w,
 					      0x1);
 			}
 		}
-		cancel_delayed_work_sync(&tx->tx_mute_dwork[decimator].dwork);
+		/* The last analog mic user turns the shared enable off. */
+		if (test_and_clear_bit(decimator, &tx->amic_users) && !tx->amic_users)
+			snd_soc_component_update_bits(component,
+						      CDC_TX_TOP_CSR_SWR_CTRL,
+						      CDC_TX_SWR_CTRL_AMIC_EN, 0);
 		break;
 	case SND_SOC_DAPM_POST_PMD:
 		snd_soc_component_write_field(component, tx_vol_ctl_reg,
 					      CDC_TXn_CLK_EN_MASK, 0x0);
 		snd_soc_component_write_field(component, dec_cfg_reg,
 					      CDC_TXn_ADC_MODE_MASK, 0x0);
-		snd_soc_component_write_field(component, tx_vol_ctl_reg,
-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
 		if (tx->bcs_enable) {
 			snd_soc_component_write_field(component, dec_cfg_reg,
 						      CDC_TXn_PH_EN_MASK, 0x0);
@@ -1161,6 +1314,7 @@ static int tx_macro_hw_params(struct snd_pcm_substream *substream,
 		return -EINVAL;
 	}
 
+	guard(mutex)(&tx->mute_lock);
 	for_each_set_bit(decimator, &tx->active_ch_mask[dai->id], TX_MACRO_DEC_MAX)
 		snd_soc_component_update_bits(component, CDC_TXn_TX_PATH_CTL(decimator),
 					      CDC_TXn_PCM_RATE_MASK,
@@ -1175,6 +1329,7 @@ static int tx_macro_get_channel_map(const struct snd_soc_dai *dai,
 	struct snd_soc_component *component = dai->component;
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
 
+	guard(mutex)(&tx->mute_lock);
 	switch (dai->id) {
 	case TX_MACRO_AIF1_CAP:
 	case TX_MACRO_AIF2_CAP:
@@ -1192,24 +1347,16 @@ static int tx_macro_digital_mute(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
 	struct tx_macro *tx = snd_soc_component_get_drvdata(component);
-	u8 decimator;
-
-	/* active decimator not set yet */
-	if (tx->active_decimator[dai->id] == -1)
+	if (stream != SNDRV_PCM_STREAM_CAPTURE || dai->id < TX_MACRO_AIF1_CAP ||
+	    dai->id > TX_MACRO_AIF3_CAP)
 		return 0;
 
-	decimator = tx->active_decimator[dai->id];
-
+	guard(mutex)(&tx->mute_lock);
 	if (mute)
-		snd_soc_component_write_field(component,
-					      CDC_TXn_TX_PATH_CTL(decimator),
-					      CDC_TXn_PGA_MUTE_MASK, 0x1);
+		set_bit(dai->id, &tx->stream_mute);
 	else
-		snd_soc_component_update_bits(component,
-					      CDC_TXn_TX_PATH_CTL(decimator),
-					      CDC_TXn_PGA_MUTE_MASK, 0x0);
-
-	return 0;
+		clear_bit(dai->id, &tx->stream_mute);
+	return tx_macro_apply_dai_mute(tx, dai->id);
 }
 
 static const struct snd_soc_dai_ops tx_macro_dai_ops = {
@@ -2028,6 +2175,12 @@ static const struct snd_soc_dapm_route tx_audio_map_v9_2[] = {
 };
 
 static const struct snd_kcontrol_new tx_macro_snd_controls[] = {
+	SOC_SINGLE_EXT("TX_AIF1 Capture Switch", SND_SOC_NOPM, TX_MACRO_AIF1_CAP, 1, 0,
+		       tx_macro_capture_switch_get, tx_macro_capture_switch_put),
+	SOC_SINGLE_EXT("TX_AIF2 Capture Switch", SND_SOC_NOPM, TX_MACRO_AIF2_CAP, 1, 0,
+		       tx_macro_capture_switch_get, tx_macro_capture_switch_put),
+	SOC_SINGLE_EXT("TX_AIF3 Capture Switch", SND_SOC_NOPM, TX_MACRO_AIF3_CAP, 1, 0,
+		       tx_macro_capture_switch_get, tx_macro_capture_switch_put),
 	SOC_SINGLE_S8_TLV("TX_DEC0 Volume",
 			  CDC_TX0_TX_VOL_CTL,
 			  -84, 40, digital_gain),
@@ -2113,6 +2266,7 @@ static int tx_macro_component_probe(struct snd_soc_component *comp)
 	struct tx_macro *tx = snd_soc_component_get_drvdata(comp);
 	int i, ret;
 
+	mutex_init(&tx->mute_lock);
 	ret = tx_macro_component_extend(comp);
 	if (ret)
 		return ret;
@@ -2136,13 +2290,24 @@ static int tx_macro_component_probe(struct snd_soc_component *comp)
 
 	snd_soc_component_update_bits(comp, CDC_TX0_TX_PATH_SEC7, 0x3F,
 				      0x0A);
-	/* Enable swr mic0 and mic1 clock */
-	snd_soc_component_write(comp, CDC_TX_TOP_CSR_SWR_AMIC0_CTL,
-				CDC_TX_SWR_MIC_CLK_DEFAULT);
-	snd_soc_component_write(comp, CDC_TX_TOP_CSR_SWR_AMIC1_CTL,
-				CDC_TX_SWR_MIC_CLK_DEFAULT);
 
 	return 0;
+}
+
+/*
+ * As the downstream kernel (bolero tx-macro.c/va-macro.c calling
+ * msm_cdc_pinctrl_set_wakeup_capable() for the SoundWire pins): while the
+ * SoundWire clock is off, a TCSR bit lets the codec's wake request on the
+ * data line reach the master's wake interrupt. Without it, the codec's
+ * interrupts (headphone jack) are lost while the bus is clock-stopped.
+ */
+static void tx_macro_swr_wake(struct tx_macro *tx, bool enable)
+{
+	if (!tx->swr_wake)
+		return;
+
+	regmap_assign_bits(tx->swr_wake, tx->swr_wake_reg, tx->swr_wake_mask,
+			   enable);
 }
 
 static int swclk_gate_enable(struct clk_hw *hw)
@@ -2151,13 +2316,18 @@ static int swclk_gate_enable(struct clk_hw *hw)
 	struct regmap *regmap = tx->regmap;
 	int ret;
 
+	tx_macro_swr_wake(tx, false);
+
 	ret = pm_runtime_resume_and_get(tx->dev);
-	if (ret < 0)
+	if (ret < 0) {
+		tx_macro_swr_wake(tx, true);
 		return ret;
+	}
 
 	ret = tx_macro_mclk_enable(tx, true);
 	if (ret) {
 		pm_runtime_put_autosuspend(tx->dev);
+		tx_macro_swr_wake(tx, true);
 		return ret;
 	}
 
@@ -2178,6 +2348,8 @@ static void swclk_gate_disable(struct clk_hw *hw)
 
 	tx_macro_mclk_enable(tx, false);
 	pm_runtime_put_autosuspend(tx->dev);
+
+	tx_macro_swr_wake(tx, true);
 }
 
 static int swclk_gate_is_enabled(struct clk_hw *hw)
@@ -2250,6 +2422,7 @@ static int tx_macro_probe(struct platform_device *pdev)
 	struct device_node *np = dev->of_node;
 	struct tx_macro *tx;
 	void __iomem *base;
+	unsigned int args[2];
 	int ret, reg;
 
 	tx = devm_kzalloc_obj(dev, *tx);
@@ -2314,6 +2487,22 @@ static int tx_macro_probe(struct platform_device *pdev)
 
 	tx->dev = dev;
 
+	tx->swr_wake = syscon_regmap_lookup_by_phandle_args(np,
+				"qcom,swr-wakeup-tcsr", 2, args);
+	if (IS_ERR(tx->swr_wake)) {
+		ret = PTR_ERR(tx->swr_wake);
+		tx->swr_wake = NULL;
+		if (ret != -ENOENT) {
+			dev_err_probe(dev, ret, "can't get qcom,swr-wakeup-tcsr\n");
+			goto err;
+		}
+	} else {
+		tx->swr_wake_reg = args[0];
+		tx->swr_wake_mask = BIT(args[1]);
+		/* downstream: qcom,chip-wakeup-default-val = <1> */
+		tx_macro_swr_wake(tx, true);
+	}
+
 	/* Set active_decimator default value */
 	tx->active_decimator[TX_MACRO_AIF1_CAP] = -1;
 	tx->active_decimator[TX_MACRO_AIF2_CAP] = -1;
@@ -2328,12 +2517,8 @@ static int tx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	ret = devm_pm_clk_create(dev);
+	ret = lpass_macro_pm_clks_init(dev);
 	if (ret)
-		goto err;
-
-	ret = of_pm_clk_add_clks(dev);
-	if (ret < 0)
 		goto err;
 
 	pm_runtime_set_autosuspend_delay(dev, 100);
@@ -2392,6 +2577,13 @@ static void tx_macro_remove(struct platform_device *pdev)
 	lpass_macro_pds_exit(tx->pds);
 }
 
+static int tx_macro_set_clocks(struct tx_macro *tx, bool enable)
+{
+	struct clk *clks[] = { tx->macro, tx->dcodec, tx->mclk, tx->npl, tx->fsgen };
+
+	return lpass_macro_pm_clks_set(tx->dev, clks, ARRAY_SIZE(clks), enable);
+}
+
 static int tx_macro_runtime_suspend(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
@@ -2399,7 +2591,7 @@ static int tx_macro_runtime_suspend(struct device *dev)
 
 	regcache_cache_only(tx->regmap, true);
 
-	ret = pm_clk_suspend(dev);
+	ret = tx_macro_set_clocks(tx, false);
 	if (ret) {
 		regcache_cache_only(tx->regmap, false);
 		return ret;
@@ -2415,7 +2607,7 @@ static int tx_macro_runtime_resume(struct device *dev)
 	struct tx_macro *tx = dev_get_drvdata(dev);
 	int ret;
 
-	ret = pm_clk_resume(dev);
+	ret = tx_macro_set_clocks(tx, true);
 	if (ret) {
 		regcache_cache_only(tx->regmap, true);
 		regcache_mark_dirty(tx->regmap);
@@ -2427,14 +2619,21 @@ static int tx_macro_runtime_resume(struct device *dev)
 	if (ret) {
 		regcache_cache_only(tx->regmap, true);
 		regcache_mark_dirty(tx->regmap);
-		pm_clk_suspend(dev);
+		tx_macro_set_clocks(tx, false);
 		return ret;
 	}
+
+	/* Enable swr mic0 and mic1 clock, regcache_sync() skips volatile regs */
+	regmap_write(tx->regmap, CDC_TX_TOP_CSR_SWR_AMIC0_CTL,
+		     CDC_TX_SWR_MIC_CLK_DEFAULT);
+	regmap_write(tx->regmap, CDC_TX_TOP_CSR_SWR_AMIC1_CTL,
+		     CDC_TX_SWR_MIC_CLK_DEFAULT);
 
 	return 0;
 }
 
 static const struct dev_pm_ops tx_macro_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
 };
 
@@ -2479,6 +2678,9 @@ static const struct tx_macro_data lpass_ver_11 = {
 
 static const struct of_device_id tx_macro_dt_match[] = {
 	{
+		.compatible = "qcom,glymur-lpass-tx-macro",
+		.data = &lpass_ver_11,
+	}, {
 		/*
 		 * The block is actually LPASS v9.4, but keep LPASS v9 match
 		 * data and audio widgets, due to compatibility reasons.

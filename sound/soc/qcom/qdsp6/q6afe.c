@@ -29,6 +29,7 @@
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
 #define AFE_SVC_CMD_SET_PARAM		0x000100f3
+#define AFE_SVC_CMD_SET_PARAM_V2	0x000100fc
 #define AFE_PORT_CMDRSP_GET_PARAM_V2	0x00010106
 #define AFE_PARAM_ID_HDMI_CONFIG	0x00010210
 #define AFE_MODULE_AUDIO_DEV_INTERFACE	0x0001020C
@@ -380,7 +381,10 @@
 #define Q6AFE_LPASS_CLK_ROOT_DEFAULT 0
 #define AFE_API_VERSION_TDM_CONFIG              1
 #define AFE_API_VERSION_SLOT_MAPPING_CONFIG	1
+#define AFE_API_VERSION_SLOT_MAPPING_CONFIG_V2	2
 #define AFE_API_VERSION_CODEC_DMA_CONFIG	1
+/* AFE service API version from which the 32-channel slot map is required. */
+#define AFE_API_VERSION_V3			3
 
 #define TIMEOUT_MS 3000
 #define AFE_CMD_RESP_AVAIL	0
@@ -647,10 +651,22 @@ struct afe_param_id_slot_mapping_cfg {
 	u16	ch_mapping[AFE_PORT_MAX_AUDIO_CHAN_CNT];
 } __packed;
 
+/* AFE API v3 widened the channel map to 32 entries; the DSP rejects the
+ * shorter v1 payload outright.
+ */
+struct afe_param_id_slot_mapping_cfg_v2 {
+	u32	minor_version;
+	u16	num_channels;
+	u16	bitwidth;
+	u32	data_align_type;
+	u16	ch_mapping[AFE_PORT_MAX_AUDIO_CHAN_CNT_V2];
+} __packed;
+
 struct q6afe_port {
 	wait_queue_head_t wait;
 	union afe_port_config port_cfg;
 	struct afe_param_id_slot_mapping_cfg *scfg;
+	struct afe_param_id_slot_mapping_cfg_v2 *scfg_v2;
 	struct aprv2_ibasic_rsp_result_t result;
 	int token;
 	int id;
@@ -986,6 +1002,7 @@ static void q6afe_port_free(struct kref *ref)
 	scoped_guard(spinlock_irqsave, &afe->port_list_lock)
 		list_del(&port->node);
 	kfree(port->scfg);
+	kfree(port->scfg_v2);
 	kfree(port);
 }
 
@@ -1028,6 +1045,7 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 		case AFE_PORT_CMD_DEVICE_STOP:
 		case AFE_PORT_CMD_DEVICE_START:
 		case AFE_SVC_CMD_SET_PARAM:
+		case AFE_SVC_CMD_SET_PARAM_V2:
 			port = q6afe_find_port(afe, hdr->token);
 			if (port) {
 				port->result = *res;
@@ -1037,6 +1055,15 @@ static int q6afe_callback(struct apr_device *adev, const struct apr_resp_pkt *da
 				afe->result = *res;
 				wake_up(&afe->wait);
 			}
+			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
+			/* Rejected vote: wake the waiter instead of timing out */
+			afe->result.opcode = AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+			afe->result.status = res->status;
+			wake_up(&afe->wait);
+			break;
+		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+			/* Unvote is not waited for */
 			break;
 		default:
 			dev_err(afe->dev, "Unknown cmd 0x%x\n",	res->opcode);
@@ -1388,6 +1415,15 @@ void q6afe_slim_port_prepare(struct q6afe_port *port,
 }
 EXPORT_SYMBOL_GPL(q6afe_slim_port_prepare);
 
+/*
+ * AFE service API v3 and later reject the legacy 8-channel slot map, so pick
+ * the payload from the version the DSP reported.
+ */
+static bool q6afe_slot_map_v2(struct q6afe *afe)
+{
+	return afe->ainfo.api_version >= AFE_API_VERSION_V3;
+}
+
 /**
  * q6afe_tdm_port_prepare() - Prepare tdm afe port.
  *
@@ -1399,6 +1435,7 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port,
 			     struct q6afe_tdm_cfg *cfg)
 {
 	union afe_port_config *pcfg = &port->port_cfg;
+	int i;
 
 	pcfg->tdm_cfg.tdm_cfg_minor_version = AFE_API_VERSION_TDM_CONFIG;
 	pcfg->tdm_cfg.num_channels = cfg->num_channels;
@@ -1407,11 +1444,33 @@ void q6afe_tdm_port_prepare(struct q6afe_port *port,
 	pcfg->tdm_cfg.data_format = cfg->data_format;
 	pcfg->tdm_cfg.sync_mode = cfg->sync_mode;
 	pcfg->tdm_cfg.sync_src = cfg->sync_src;
+	pcfg->tdm_cfg.ctrl_data_out_enable = cfg->data_out_enable;
+	pcfg->tdm_cfg.ctrl_invert_sync_pulse = cfg->invert_sync;
+	pcfg->tdm_cfg.ctrl_sync_data_delay = cfg->sync_data_delay;
 	pcfg->tdm_cfg.nslots_per_frame = cfg->nslots_per_frame;
 
 	pcfg->tdm_cfg.slot_width = cfg->slot_width;
 	pcfg->tdm_cfg.slot_mask = cfg->slot_mask;
-	port->scfg = kzalloc_obj(*port->scfg);
+
+	if (q6afe_slot_map_v2(port->afe)) {
+		if (!port->scfg_v2)
+			port->scfg_v2 = kzalloc_obj(*port->scfg_v2);
+		if (!port->scfg_v2)
+			return;
+
+		port->scfg_v2->minor_version = AFE_API_VERSION_SLOT_MAPPING_CONFIG_V2;
+		port->scfg_v2->num_channels = cfg->num_channels;
+		port->scfg_v2->bitwidth = cfg->bit_width;
+		port->scfg_v2->data_align_type = cfg->data_align_type;
+		for (i = 0; i < AFE_PORT_MAX_AUDIO_CHAN_CNT_V2; i++)
+			port->scfg_v2->ch_mapping[i] = 0xFFFF;
+		memcpy(port->scfg_v2->ch_mapping, cfg->ch_mapping,
+				sizeof(u16) * AFE_PORT_MAX_AUDIO_CHAN_CNT);
+		return;
+	}
+
+	if (!port->scfg)
+		port->scfg = kzalloc_obj(*port->scfg);
 	if (!port->scfg)
 		return;
 
@@ -1728,13 +1787,24 @@ int q6afe_port_start(struct q6afe_port *port)
 		return ret;
 	}
 
-	if (port->scfg) {
+	if (port->scfg_v2) {
+		ret  = q6afe_port_set_param_v2(port, port->scfg_v2,
+					AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
+					AFE_MODULE_TDM, sizeof(*port->scfg_v2));
+		if (ret) {
+			dev_err(afe->dev,
+				"tdm slot map v2 for port 0x%x failed %d\n",
+				port_id, ret);
+			return ret;
+		}
+	} else if (port->scfg) {
 		ret  = q6afe_port_set_param_v2(port, port->scfg,
 					AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG,
 					AFE_MODULE_TDM, sizeof(*port->scfg));
 		if (ret) {
-			dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
-			port_id, ret);
+			dev_err(afe->dev,
+				"tdm slot map v1 for port 0x%x failed %d\n",
+				port_id, ret);
 			return ret;
 		}
 	}
@@ -1933,7 +2003,7 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	struct q6afe *afe = dev_get_drvdata(dev->parent);
 	struct afe_cmd_remote_lpass_core_hw_vote_request *vote_cfg;
 	struct apr_pkt *pkt;
-	int ret = 0;
+	int ret = 0, tries;
 	int pkt_size = APR_HDR_SIZE + sizeof(*vote_cfg);
 
 	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
@@ -1951,16 +2021,39 @@ int q6afe_vote_lpass_core_hw(struct device *dev, uint32_t hw_block_id,
 	pkt->hdr.dest_port = 0;
 	pkt->hdr.token = hw_block_id;
 	pkt->hdr.opcode = AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST;
+
+	/*
+	 * The AFE service registers before the DSP has finished bringing up
+	 * its audio services, and a vote sent then is rejected. Downstream
+	 * checks that the core reports ready first; warn if it does not.
+	 */
+	if (!q6core_is_adsp_ready())
+		dev_warn(afe->dev, "ADSP not ready, voting anyway\n");
+
 	vote_cfg->hw_block_id = hw_block_id;
 	strscpy(vote_cfg->client_name, client_name,
 			sizeof(vote_cfg->client_name));
 
-	ret = afe_apr_send_pkt(afe, pkt, NULL,
-			       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
-	if (ret)
+	/*
+	 * Even after the core reports ready and audio_pd is up, the DSP keeps
+	 * rejecting HW votes for a while after boot. Retry for up to 5 s.
+	 */
+	for (tries = 0; tries < 50; tries++) {
+		ret = afe_apr_send_pkt(afe, pkt, NULL,
+				       AFE_CMD_RSP_REMOTE_LPASS_CORE_HW_VOTE_REQUEST);
+		if (ret != -EINVAL)
+			break;
+		msleep(100);
+	}
+	if (ret) {
 		dev_err(afe->dev, "AFE failed to vote (%d)\n", hw_block_id);
-	else
-		*client_handle = afe->vote_result;
+		return ret;
+	}
+
+	if (tries)
+		dev_info(afe->dev, "HW vote %d accepted after %d retries\n",
+			 hw_block_id, tries);
+	*client_handle = afe->vote_result;
 
 	return ret;
 }
