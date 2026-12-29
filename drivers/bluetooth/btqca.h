@@ -74,6 +74,7 @@ enum qca_baudrate {
 	QCA_BAUDRATE_1600000,
 	QCA_BAUDRATE_3200000,
 	QCA_BAUDRATE_3500000,
+	QCA_BAUDRATE_8000000 = 21,
 	QCA_BAUDRATE_AUTO	= 0xFE,
 	QCA_BAUDRATE_RESERVED
 };
@@ -101,6 +102,7 @@ struct qca_fw_config {
 	bdaddr_t bdaddr;
 	bool no_ibs;	/* keep in-band sleep as the vendor NVM has it */
 	bool no_deep_sleep;	/* keep the controller out of deep sleep */
+	bool brahma;	/* WCN7861/Peach: pace TLV sends and use its IBS tag layout */
 };
 
 struct edl_event_hdr {
