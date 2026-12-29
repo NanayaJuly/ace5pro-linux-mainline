@@ -7,6 +7,7 @@
  * Copyright (c) 2015, The Linux Foundation. All rights reserved.
  * Copyright (C) 2015-2018 Linaro Ltd.
  */
+#include <dt-bindings/power/qcom,rpmhpd.h>
 #include <linux/clk.h>
 #include <linux/interconnect.h>
 #include <linux/media-bus-format.h>
@@ -29,14 +30,443 @@
 #include <media/v4l2-fwnode.h>
 
 #include "camss.h"
+#include "camss-cdm.h"
 
 #define CAMSS_CLOCK_MARGIN_NUMERATOR 105
 #define CAMSS_CLOCK_MARGIN_DENOMINATOR 100
 
+/*
+ * C-PHY encodes data by 16/7 ~ 2.28 bits/symbol
+ * D-PHY doesn't encode data, thus 16/16 = 1 b/s
+ */
+#define CAMSS_COMMON_PHY_DIVIDENT 16
+#define CAMSS_CPHY_DIVISOR 7
+#define CAMSS_DPHY_DIVISOR 16
+
 /* Top-level CAMSS version register */
 #define CAMSS_HW_VERSION		0x0
 
+/* CPAS_TOP registers and AHB rates for MAIN_CAM/AON_CAM mux control */
+#define CPAS_TOP_HW_VERSION			0x0
+#define CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL	0x1e0
+#define CPAS_TOP_AON_CAM_SEL_MAIN		0x00000000
+#define CPAS_TOP_AON_CAM_SEL_AON		0x00000101
+#define CPAS_AHB_RATE_HZ			80000000
+#define CPAS_FAST_AHB_RATE_HZ			100000000
 static const struct parent_dev_ops vfe_parent_dev_ops;
+
+/*
+ * Eliza: only the lite path. Its full CSIDs and TFEs are a newer family the
+ * driver does not support; CSID lite 970 matches the gen3 lite registers.
+ */
+static const struct camss_subdev_resources csiphy_res_eliza[] = {
+	/* CSIPHY0 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9", .init_load_uA = 82290 },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 7810 },
+		},
+		.clock = { "csiphy0", "csiphy0_timer" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 } },
+		.reg = { "csiphy0" },
+		.interrupt = { "csiphy0" },
+		.csiphy = {
+			.id = 0,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845,
+		},
+	},
+	/* CSIPHY1 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9", .init_load_uA = 82290 },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 7810 },
+		},
+		.clock = { "csiphy1", "csiphy1_timer" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 } },
+		.reg = { "csiphy1" },
+		.interrupt = { "csiphy1" },
+		.csiphy = {
+			.id = 1,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845,
+		},
+	},
+	/* CSIPHY2 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9", .init_load_uA = 82290 },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 7810 },
+		},
+		.clock = { "csiphy2", "csiphy2_timer" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 } },
+		.reg = { "csiphy2" },
+		.interrupt = { "csiphy2" },
+		.csiphy = {
+			.id = 2,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845,
+		},
+	},
+	/* CSIPHY3 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9", .init_load_uA = 82290 },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 7810 },
+		},
+		.clock = { "csiphy3", "csiphy3_timer" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 } },
+		.reg = { "csiphy3" },
+		.interrupt = { "csiphy3" },
+		.csiphy = {
+			.id = 3,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845,
+		},
+	},
+};
+
+static const struct camss_subdev_resources csid_res_eliza[] = {
+	/* CSID lite */
+	{
+		.regulators = { },
+		.clock = { "vfe_lite_ahb", "vfe_lite_csid", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 0 },
+				{ 400000000, 480000000 },
+				{ 0 } },
+		.reg = { "csid_lite0" },
+		.interrupt = { "csid_lite0" },
+		.csid = {
+			.is_lite = true,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_gen3,
+			.formats = &csid_formats_gen2,
+		},
+	},
+};
+
+static const struct camss_subdev_resources vfe_res_eliza[] = {
+	/* VFE lite */
+	{
+		.regulators = { },
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "camnoc_rt_axi", "camnoc_nrt_axi", "cpas_vfe_lite",
+			   "vfe_lite_ahb", "vfe_lite", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 300000000 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 400000000, 480000000 },
+				{ 0 } },
+		.reg = { "vfe_lite0" },
+		.interrupt = { "vfe_lite0" },
+		.vfe = {
+			.line_num = 4,
+			.is_lite = true,
+			.hw_ops = &vfe_ops_gen3,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845,
+		},
+	},
+};
+
+static const struct resources_icc icc_res_eliza[] = {
+	{
+		.name = "ahb",
+		.icc_bw_tbl.avg = 38400,
+		.icc_bw_tbl.peak = 76800,
+	},
+	{
+		.name = "hf_mnoc",
+		.icc_bw_tbl.avg = 2097152,
+		.icc_bw_tbl.peak = 2097152,
+	},
+};
+
+static const struct camss_subdev_resources csiphy_res_kaanapali[] = {
+	/* CSIPHY0 */
+	{
+		.csiphy = {
+			.id = 0,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+	/* CSIPHY1 */
+	{
+		.csiphy = {
+			.id = 1,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+	/* CSIPHY2 */
+	{
+		.csiphy = {
+			.id = 2,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+	/* CSIPHY3 */
+	{
+		.csiphy = {
+			.id = 3,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+	/* CSIPHY4 */
+	{
+		.csiphy = {
+			.id = 4,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+	/* CSIPHY5 */
+	{
+		.csiphy = {
+			.id = 5,
+			.formats = &csiphy_formats_sdm845
+		},
+	},
+};
+
+static const struct camss_subdev_resources csid_res_kaanapali[] = {
+	/* CSID0 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_1080,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID1 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_1080,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID2 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid2" },
+		.interrupt = { "csid2" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_1080,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID_LITE0 */
+	{
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid_lite0" },
+		.interrupt = { "csid_lite0" },
+		.csid = {
+			.is_lite = true,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_1080,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID_LITE1 */
+	{
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid_lite1" },
+		.interrupt = { "csid_lite1" },
+		.csid = {
+			.is_lite = true,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_1080,
+			.formats = &csid_formats_gen2
+		}
+	}
+};
+
+/* In Kaanapali, CAMNOC requires all CPAS_TFEX clocks
+ * to operate on any TFE Full.
+ */
+static const struct camss_subdev_resources vfe_res_kaanapali[] = {
+	/* VFE0 - TFE Full */
+	{
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "vfe0_fast_ahb", "vfe0",
+			   "cpas_vfe0", "cpas_vfe1", "cpas_vfe2",
+			   "camnoc_rt_axi", "camnoc_nrt_axi", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 360280000, 480000000, 630000000, 716000000,
+				  833000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 200000000, 300000000, 400000000, 480000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 3,
+			.is_lite = false,
+			.has_pd = true,
+			.pd_name = "ife0",
+			.hw_ops = &vfe_ops_1080,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE1 - TFE Full */
+	{
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "vfe1_fast_ahb", "vfe1",
+			   "cpas_vfe0", "cpas_vfe1", "cpas_vfe2",
+			   "camnoc_rt_axi", "camnoc_nrt_axi", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 360280000, 480000000, 630000000, 716000000,
+				  833000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 200000000, 300000000, 400000000, 480000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 3,
+			.is_lite = false,
+			.has_pd = true,
+			.pd_name = "ife1",
+			.hw_ops = &vfe_ops_1080,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE2 - TFE Full */
+	{
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "vfe2_fast_ahb", "vfe2",
+			   "cpas_vfe0", "cpas_vfe1", "cpas_vfe2",
+			   "camnoc_rt_axi", "camnoc_nrt_axi", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 360280000, 480000000, 630000000, 716000000,
+				  833000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 200000000, 300000000, 400000000, 480000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe2" },
+		.interrupt = { "vfe2" },
+		.vfe = {
+			.line_num = 3,
+			.is_lite = false,
+			.has_pd = true,
+			.pd_name = "ife2",
+			.hw_ops = &vfe_ops_1080,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE3 - IFE Lite */
+	{
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "vfe_lite_ahb", "vfe_lite",
+			   "cpas_vfe_lite", "camnoc_rt_axi",
+			   "camnoc_nrt_axi", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 266666667, 400000000, 480000000 },
+				{ 0 },
+				{ 200000000, 300000000, 400000000, 480000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe_lite0" },
+		.interrupt = { "vfe_lite0" },
+		.vfe = {
+			.line_num = 3,
+			.is_lite = true,
+			.hw_ops = &vfe_ops_1080,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE4 - IFE Lite */
+	{
+		.clock = { "gcc_axi_hf", "cpas_ahb", "cpas_fast_ahb",
+			   "vfe_lite_ahb", "vfe_lite",
+			   "cpas_vfe_lite", "camnoc_rt_axi",
+			   "camnoc_nrt_axi", "qdss_debug_xo" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 0 },
+				{ 266666667, 400000000, 480000000 },
+				{ 0 },
+				{ 200000000, 300000000, 400000000, 480000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe_lite1" },
+		.interrupt = { "vfe_lite1" },
+		.vfe = {
+			.line_num = 3,
+			.is_lite = true,
+			.hw_ops = &vfe_ops_1080,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+};
+
+static const struct resources_icc icc_res_kaanapali[] = {
+	{
+		.name = "ahb",
+		.icc_bw_tbl.avg = 150000,
+		.icc_bw_tbl.peak = 300000,
+	},
+	/* Based on 4096 x 3072 30 FPS 2496 Mbps mode */
+	{
+		.name = "hf_mnoc",
+		.icc_bw_tbl.avg = 471860,
+		.icc_bw_tbl.peak = 925857,
+	}
+};
 
 static const struct camss_subdev_resources csiphy_res_8x16[] = {
 	/* CSIPHY0 */
@@ -808,6 +1238,203 @@ static const struct resources_icc icc_res_2290[] = {
 		.icc_bw_tbl.avg = 2097152,
 		.icc_bw_tbl.peak = 3000000,
 	},
+};
+
+/*
+ * SM6225 (khaje): the QCM2290 blocks plus a third CSIPHY, CSID and TFE. Clock
+ * levels and PHY supplies are the downstream ones (khaje-camera.dtsi): PHY
+ * 256/384 MHz with a 300 MHz timer on L4A (0.88-1.05 V) and L18A
+ * (1.2-1.3 V), CSID 266.6/426.4/466.5 MHz, TFE 300/460.8/576 MHz. The loads
+ * are the ones downstream applies: it reads the first three values of
+ * "rgltr-load-current = <0 0 15900 9000>" for its three supplies (GDSC,
+ * L4A, L18A).
+ * The CSIDs also set the downstream CPAS rates, which nothing else here
+ * sets: top AHB 80 MHz, and camnoc AXI 150 MHz, downstream's floor while a
+ * camera runs ("camnoc-axi-min-ib-bw" 3 GB/s over the 32-byte camnoc rounds
+ * up to its 150 MHz level). Left at 19.2 MHz, the camnoc can't take a
+ * full-speed sensor and the TFE reports CCIF violations.
+ */
+static const struct camss_subdev_resources csiphy_res_6225[] = {
+	/* CSIPHY0 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9" },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 15900 }
+		},
+		.clock = { "top_ahb", "ahb", "csiphy0", "csiphy0_timer" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 256000000, 384000000 },
+				{ 300000000 } },
+		.reg = { "csiphy0" },
+		.interrupt = { "csiphy0" },
+		.csiphy = {
+			.id = 0,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+
+	/* CSIPHY1 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9" },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 15900 }
+		},
+		.clock = { "top_ahb", "ahb", "csiphy1", "csiphy1_timer" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 256000000, 384000000 },
+				{ 300000000 } },
+		.reg = { "csiphy1" },
+		.interrupt = { "csiphy1" },
+		.csiphy = {
+			.id = 1,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+
+	/* CSIPHY2 */
+	{
+		.regulators = {
+			{ .supply = "vdd-csiphy-0p9" },
+			{ .supply = "vdd-csiphy-1p2", .init_load_uA = 15900 }
+		},
+		.clock = { "top_ahb", "ahb", "csiphy2", "csiphy2_timer" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 256000000, 384000000 },
+				{ 300000000 } },
+		.reg = { "csiphy2" },
+		.interrupt = { "csiphy2" },
+		.csiphy = {
+			.id = 2,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	}
+};
+
+static const struct camss_subdev_resources csid_res_6225[] = {
+	/* CSID0 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "csi0", "vfe0_cphy_rx", "vfe0" },
+		.clock_rate = { { 80000000 },
+				{ 0 },
+				{ 150000000 },
+				{ 266571429, 426400000, 466500000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.hw_ops = &csid_ops_340,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+
+	/* CSID1 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "csi1", "vfe1_cphy_rx", "vfe1" },
+		.clock_rate = { { 80000000 },
+				{ 0 },
+				{ 150000000 },
+				{ 266571429, 426400000, 466500000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.hw_ops = &csid_ops_340,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+
+	/* CSID2 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "csi2", "vfe2_cphy_rx", "vfe2" },
+		.clock_rate = { { 80000000 },
+				{ 0 },
+				{ 150000000 },
+				{ 266571429, 426400000, 466500000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid2" },
+		.interrupt = { "csid2" },
+		.csid = {
+			.hw_ops = &csid_ops_340,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	}
+};
+
+static const struct camss_subdev_resources vfe_res_6225[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "vfe0", "camnoc_rt_axi", "camnoc_nrt_axi" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 300000000, 460800000, 576000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 4,
+			.hw_ops = &vfe_ops_340,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+
+	/* VFE1 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "vfe1", "camnoc_rt_axi", "camnoc_nrt_axi" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 300000000, 460800000, 576000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 4,
+			.hw_ops = &vfe_ops_340,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+
+	/* VFE2 */
+	{
+		.regulators = {},
+		.clock = { "top_ahb", "ahb", "axi", "vfe2", "camnoc_rt_axi", "camnoc_nrt_axi" },
+		.clock_rate = { { 0 },
+				{ 0 },
+				{ 0 },
+				{ 300000000, 460800000, 576000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe2" },
+		.interrupt = { "vfe2" },
+		.vfe = {
+			.line_num = 4,
+			.hw_ops = &vfe_ops_340,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	}
 };
 
 static const struct camss_subdev_resources csiphy_res_660[] = {
@@ -2242,6 +2869,223 @@ static const struct resources_icc icc_res_sm8250[] = {
 	},
 };
 
+static const struct camss_subdev_resources csid_res_8350[] = {
+	/* CSID0 */
+	{
+		.regulators = {},
+		.clock = { "vfe0_csid", "vfe0_cphy_rx", "vfe0", "vfe0_areg", "vfe0_ahb" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID1 */
+	{
+		.regulators = {},
+		.clock = { "vfe1_csid", "vfe1_cphy_rx", "vfe1", "vfe1_areg", "vfe1_ahb" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID2 */
+	{
+		.regulators = {},
+		.clock = { "vfe2_csid", "vfe2_cphy_rx", "vfe2", "vfe2_areg", "vfe2_ahb" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid2" },
+		.interrupt = { "csid2" },
+		.csid = {
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID3 (lite0) */
+	{
+		.regulators = {},
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite", "vfe_lite_ahb" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid3" },
+		.interrupt = { "csid3" },
+		.csid = {
+			.is_lite = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID4 (lite1) */
+	{
+		.regulators = {},
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite", "vfe_lite_ahb" },
+		.clock_rate = { { 400000000 },
+				{ 400000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "csid4" },
+		.interrupt = { "csid4" },
+		.csid = {
+			.is_lite = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	}
+};
+
+static const struct camss_subdev_resources vfe_res_8350[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
+			   "camnoc_axi", "vfe0_ahb", "vfe0_areg", "vfe0",
+			   "vfe0_axi", "cam_hf_axi" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 0 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 300000000 },
+				{ 338000000, 475000000, 600000000, 720000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "ife0",
+			.hw_ops = &vfe_ops_480,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE1 */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
+			   "camnoc_axi", "vfe1_ahb", "vfe1_areg", "vfe1",
+			   "vfe1_axi", "cam_hf_axi" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 0 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 300000000 },
+				{ 338000000, 475000000, 600000000, 720000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "ife1",
+			.hw_ops = &vfe_ops_480,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE2 */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
+			   "camnoc_axi", "vfe2_ahb", "vfe2_areg", "vfe2",
+			   "vfe2_axi", "cam_hf_axi" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 0 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 300000000 },
+				{ 338000000, 475000000, 600000000, 720000000 },
+				{ 0 },
+				{ 0 } },
+		.reg = { "vfe2" },
+		.interrupt = { "vfe2" },
+		.vfe = {
+			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "ife2",
+			.hw_ops = &vfe_ops_480,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE3 (lite0) */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
+			   "camnoc_axi", "vfe_lite_ahb", "vfe_lite_axi",
+			   "vfe_lite", "cam_hf_axi" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 0 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 400000000, 480000000 },
+				{ 0 } },
+		.reg = { "vfe_lite0" },
+		.interrupt = { "vfe_lite0" },
+		.vfe = {
+			.is_lite = true,
+			.line_num = 4,
+			.hw_ops = &vfe_ops_480,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE4 (lite1) */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi_src", "slow_ahb_src", "cpas_ahb",
+			   "camnoc_axi", "vfe_lite_ahb", "vfe_lite_axi",
+			   "vfe_lite", "cam_hf_axi" },
+		.clock_rate = { { 0 },
+				{ 80000000 },
+				{ 0 },
+				{ 300000000, 400000000 },
+				{ 0 },
+				{ 0 },
+				{ 400000000, 480000000 },
+				{ 0 } },
+		.reg = { "vfe_lite1" },
+		.interrupt = { "vfe_lite1" },
+		.vfe = {
+			.is_lite = true,
+			.line_num = 4,
+			.hw_ops = &vfe_ops_480,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+};
+
 static const struct camss_subdev_resources csiphy_res_7280[] = {
 	/* CSIPHY0 */
 	{
@@ -2975,7 +3819,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy0", "csiphy0_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy0" },
 		.interrupt = { "csiphy0" },
@@ -2992,7 +3836,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy1", "csiphy1_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy1" },
 		.interrupt = { "csiphy1" },
@@ -3009,7 +3853,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy2", "csiphy2_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy2" },
 		.interrupt = { "csiphy2" },
@@ -3026,7 +3870,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy3", "csiphy3_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy3" },
 		.interrupt = { "csiphy3" },
@@ -3043,7 +3887,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18600 }
 		},
 		.clock = { "csiphy4", "csiphy4_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy4" },
 		.interrupt = { "csiphy4" },
@@ -3060,7 +3904,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy5", "csiphy5_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy5" },
 		.interrupt = { "csiphy5" },
@@ -3077,7 +3921,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18600 }
 		},
 		.clock = { "csiphy6", "csiphy6_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy6" },
 		.interrupt = { "csiphy6" },
@@ -3094,7 +3938,7 @@ static const struct camss_subdev_resources csiphy_res_8550[] = {
 			{ .supply = "vdda-pll", .init_load_uA = 18000 }
 		},
 		.clock = { "csiphy7", "csiphy7_timer" },
-		.clock_rate = { { 400000000, 480000000 },
+		.clock_rate = { { 400000000 },
 				{ 400000000 } },
 		.reg = { "csiphy7" },
 		.interrupt = { "csiphy7" },
@@ -4103,6 +4947,93 @@ static const struct resources_icc icc_res_sa8775p[] = {
 	},
 };
 
+static const struct camss_subdev_resources csid_res_sm8750[] = {
+	/* CSID0 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_980,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID1 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_980,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID2 */
+	{
+		.clock = { "csid", "csid_csiphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid2" },
+		.interrupt = { "csid2" },
+		.csid = {
+			.is_lite = false,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_980,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID_LITE0 */
+	{
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid_lite0" },
+		.interrupt = { "csid_lite0" },
+		.csid = {
+			.is_lite = true,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_980,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID_LITE1 */
+	{
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 400000000, 480000000 },
+				{ 400000000, 480000000 } },
+		.reg = { "csid_lite1" },
+		.interrupt = { "csid_lite1" },
+		.csid = {
+			.is_lite = true,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.hw_ops = &csid_ops_980,
+			.formats = &csid_formats_gen2
+		}
+	}
+};
+
+static const struct resources_icc icc_res_sm8750[] = {
+	{
+		.name = "ahb",
+		.icc_bw_tbl.avg = 150000,
+		.icc_bw_tbl.peak = 300000,
+	},
+	/* Based on 4096 x 3072 30 FPS 2496 Mbps mode */
+	{
+		.name = "hf_mnoc",
+		.icc_bw_tbl.avg = 471860,
+		.icc_bw_tbl.peak = 925857,
+	},
+};
+
 static const struct camss_subdev_resources csiphy_res_x1e80100[] = {
 	/* CSIPHY0 */
 	{
@@ -4540,19 +5471,22 @@ struct media_pad *camss_find_sensor_pad(struct media_entity *entity)
  * @entity: Media entity in the current pipeline
  * @bpp: Number of bits per pixel for the current format
  * @lanes: Number of lanes in the link to the sensor
+ * @cphy: If C-PHY encoding is used.
  *
  * Return link frequency on success or a negative error code otherwise
  */
 s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
-			unsigned int lanes)
+			unsigned int lanes, const bool cphy)
 {
 	struct media_pad *sensor_pad;
+	unsigned int div = lanes * 2 * (cphy ? CAMSS_CPHY_DIVISOR :
+					       CAMSS_DPHY_DIVISOR);
 
 	sensor_pad = camss_find_sensor_pad(entity);
 	if (!sensor_pad)
 		return -ENODEV;
 
-	return v4l2_get_link_freq(sensor_pad, bpp, 2 * lanes);
+	return v4l2_get_link_freq(sensor_pad, CAMSS_COMMON_PHY_DIVIDENT * bpp, div);
 }
 
 /*
@@ -4694,11 +5628,11 @@ static int camss_parse_endpoint_node(struct device *dev,
 	if (ret)
 		return ret;
 
-	/*
-	 * Most SoCs support both D-PHY and C-PHY standards, but currently only
-	 * D-PHY is supported in the driver.
-	 */
-	if (vep.bus_type != V4L2_MBUS_CSI2_DPHY) {
+	switch (vep.bus_type) {
+	case V4L2_MBUS_CSI2_CPHY:
+	case V4L2_MBUS_CSI2_DPHY:
+		break;
+	default:
 		dev_err(dev, "Unsupported bus type %d\n", vep.bus_type);
 		return -EINVAL;
 	}
@@ -4706,9 +5640,13 @@ static int camss_parse_endpoint_node(struct device *dev,
 	csd->interface.csiphy_id = vep.base.port;
 
 	mipi_csi2 = &vep.bus.mipi_csi2;
-	lncfg->clk.pos = mipi_csi2->clock_lane;
-	lncfg->clk.pol = mipi_csi2->lane_polarities[0];
 	lncfg->num_data = mipi_csi2->num_data_lanes;
+	lncfg->phy_cfg = vep.bus_type;
+
+	if (lncfg->phy_cfg != V4L2_MBUS_CSI2_CPHY) {
+		lncfg->clk.pos = mipi_csi2->clock_lane;
+		lncfg->clk.pol = mipi_csi2->lane_polarities[0];
+	}
 
 	lncfg->data = devm_kzalloc_objs(dev, *lncfg->data, lncfg->num_data);
 	if (!lncfg->data)
@@ -4889,6 +5827,31 @@ static int camss_init_subdevices(struct camss *camss)
 		camss->top_base = base;
 	}
 
+	/* Optional CPAS top register block for MAIN_CAM / AON_CAM mux */
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "cpas_top")) {
+		void __iomem *base;
+
+		base = devm_platform_ioremap_resource_byname(pdev, "cpas_top");
+		if (IS_ERR(base))
+			return PTR_ERR(base);
+		camss->cpas_top_base = base;
+
+		camss->core_ahb_clk = devm_clk_get_optional(camss->dev,
+							    "core_ahb");
+		if (IS_ERR(camss->core_ahb_clk))
+			return PTR_ERR(camss->core_ahb_clk);
+
+		camss->cpas_ahb_clk = devm_clk_get_optional(camss->dev,
+							    "cpas_ahb");
+		if (IS_ERR(camss->cpas_ahb_clk))
+			return PTR_ERR(camss->cpas_ahb_clk);
+
+		camss->cpas_fast_ahb_clk =
+			devm_clk_get_optional(camss->dev, "cpas_fast_ahb");
+		if (IS_ERR(camss->cpas_fast_ahb_clk))
+			return PTR_ERR(camss->cpas_fast_ahb_clk);
+	}
+
 	for (i = 0; i < camss->res->csid_num; i++) {
 		ret = msm_csid_subdev_init(camss, &camss->csid[i],
 					   &res->csid_res[i], i);
@@ -5047,7 +6010,20 @@ void camss_reg_update(struct camss *camss, int hw_id, int port_id, bool is_clear
 	if (hw_id < camss->res->csid_num) {
 		csid = &camss->csid[hw_id];
 
-		csid->res->hw_ops->reg_update(csid, port_id, is_clear);
+		if (csid->res->hw_ops->reg_update)
+			csid->res->hw_ops->reg_update(csid, port_id, is_clear);
+	}
+}
+
+void camss_addr_update(struct camss *camss, int hw_id, int port_id, bool is_clear)
+{
+	struct csid_device *csid;
+
+	if (hw_id < camss->res->csid_num) {
+		csid = &camss->csid[hw_id];
+
+		if (csid->res->hw_ops->addr_update)
+			csid->res->hw_ops->addr_update(csid, port_id, is_clear);
 	}
 }
 
@@ -5199,49 +6175,44 @@ static int camss_subdev_notifier_bound(struct v4l2_async_notifier *async,
 	u8 id = csd->interface.csiphy_id;
 	struct csiphy_device *csiphy = &camss->csiphy[id];
 
+	struct media_entity *sensor = &subdev->entity;
+	unsigned int i;
+	int ret;
+
 	csiphy->cfg.csi2 = &csd->interface.csi2;
 	subdev->host_priv = csiphy;
 
-	return 0;
+	/*
+	 * Link the sensor and give it its nodes now, rather than once every
+	 * sensor in the device tree has bound: a sensor that never probes
+	 * would otherwise leave the phone without any camera.
+	 */
+	for (i = 0; i < sensor->num_pads; i++) {
+		if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
+			break;
+	}
+	if (i == sensor->num_pads) {
+		dev_err(camss->dev, "No source pad in external entity\n");
+		return -EINVAL;
+	}
+
+	ret = media_create_pad_link(sensor, i, &csiphy->subdev.entity,
+				    MSM_CSIPHY_PAD_SINK,
+				    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
+	if (ret < 0) {
+		camss_link_err(camss, sensor->name, csiphy->subdev.entity.name,
+			       ret);
+		return ret;
+	}
+
+	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
 }
 
 static int camss_subdev_notifier_complete(struct v4l2_async_notifier *async)
 {
 	struct camss *camss = container_of(async, struct camss, notifier);
-	struct v4l2_device *v4l2_dev = &camss->v4l2_dev;
-	struct v4l2_subdev *sd;
 
-	list_for_each_entry(sd, &v4l2_dev->subdevs, list) {
-		struct csiphy_device *csiphy = sd->host_priv;
-		struct media_entity *input, *sensor;
-		unsigned int i;
-		int ret;
-
-		if (!csiphy)
-			continue;
-
-		input = &csiphy->subdev.entity;
-		sensor = &sd->entity;
-
-		for (i = 0; i < sensor->num_pads; i++) {
-			if (sensor->pads[i].flags & MEDIA_PAD_FL_SOURCE)
-				break;
-		}
-		if (i == sensor->num_pads) {
-			dev_err(camss->dev,
-				"No source pad in external entity\n");
-			return -EINVAL;
-		}
-
-		ret = media_create_pad_link(sensor, i, input,
-					    MSM_CSIPHY_PAD_SINK,
-					    MEDIA_LNK_FL_IMMUTABLE | MEDIA_LNK_FL_ENABLED);
-		if (ret < 0) {
-			camss_link_err(camss, sensor->name, input->name, ret);
-			return ret;
-		}
-	}
-
+	/* The sensors are linked as they bind; this adds their lenses' nodes */
 	return v4l2_device_register_subdev_nodes(&camss->v4l2_dev);
 }
 
@@ -5253,6 +6224,51 @@ static const struct v4l2_async_notifier_operations camss_subdev_notifier_ops = {
 static const struct media_device_ops camss_media_ops = {
 	.link_notify = v4l2_pipeline_link_notify,
 };
+
+static int camss_icc_set(struct camss *camss, bool on)
+{
+	const struct resources_icc *icc_res = camss->res->icc_res;
+	int i;
+	int ret;
+
+	for (i = 0; i < camss->res->icc_path_num; i++) {
+		ret = icc_set_bw(camss->icc_path[i],
+				 on ? icc_res[i].icc_bw_tbl.avg : 0,
+				 on ? icc_res[i].icc_bw_tbl.peak : 0);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+/*
+ * The CCI shares the TITAN_TOP domain and keeps it powered for a while after
+ * each transfer. When the camera NoC votes go to zero while the domain stays
+ * powered and come back within the same power cycle, RPMh never completes the
+ * request and every later interconnect vote waits for it. The votes are
+ * therefore dropped once TITAN_TOP is off, not when CAMSS suspends.
+ */
+static int camss_genpd_notify(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	struct camss *camss = container_of(nb, struct camss, genpd_nb);
+
+	if (action == GENPD_NOTIFY_OFF)
+		camss_icc_set(camss, false);
+
+	return NOTIFY_OK;
+}
+
+/* Drop the interconnect votes only once the TITAN_TOP domain of @pd is off */
+static void camss_follow_genpd(struct camss *camss, struct device *pd)
+{
+	camss->genpd_nb.notifier_call = camss_genpd_notify;
+	if (!dev_pm_genpd_add_notifier(pd, &camss->genpd_nb))
+		camss->icc_follows_genpd = true;
+	else
+		dev_warn(camss->dev, "interconnect votes follow runtime PM\n");
+}
 
 static int camss_configure_pd(struct camss *camss)
 {
@@ -5274,9 +6290,12 @@ static int camss_configure_pd(struct camss *camss)
 	 * If a platform device has just one power domain, then it is attached
 	 * at platform_probe() level, thus there shall be no need and even no
 	 * option to attach it again, this is the case for CAMSS on MSM8916.
+	 * That one domain is TITAN_TOP where the CCI shares it.
 	 */
-	if (camss->genpd_num == 1)
+	if (camss->genpd_num == 1) {
+		camss_follow_genpd(camss, dev);
 		return 0;
+	}
 
 	/* count the # of VFEs which have flagged power-domain */
 	for (vfepd_num = i = 0; i < camss->res->vfe_num; i++) {
@@ -5325,8 +6344,20 @@ static int camss_configure_pd(struct camss *camss)
 		goto fail_pm;
 	}
 
+	camss_follow_genpd(camss, camss->genpd);
+
+	camss->aon_cx_pd = dev_pm_domain_attach_by_name(camss->dev, "cx");
+	if (IS_ERR(camss->aon_cx_pd)) {
+		ret = PTR_ERR(camss->aon_cx_pd);
+		camss->aon_cx_pd = NULL;
+		goto fail_link;
+	}
+
 	return 0;
 
+fail_link:
+	device_link_del(camss->genpd_link);
+	camss->genpd_link = NULL;
 fail_pm:
 	dev_pm_domain_detach(camss->genpd, true);
 
@@ -5360,10 +6391,19 @@ static void camss_genpd_subdevice_cleanup(struct camss *camss)
 
 static void camss_genpd_cleanup(struct camss *camss)
 {
-	if (camss->genpd_num == 1)
+	if (camss->genpd_num == 1) {
+		if (camss->icc_follows_genpd)
+			dev_pm_genpd_remove_notifier(camss->dev);
 		return;
+	}
 
 	camss_genpd_subdevice_cleanup(camss);
+
+	if (camss->icc_follows_genpd)
+		dev_pm_genpd_remove_notifier(camss->genpd);
+
+	if (camss->aon_cx_pd)
+		dev_pm_domain_detach(camss->aon_cx_pd, true);
 
 	if (camss->genpd_link)
 		device_link_del(camss->genpd_link);
@@ -5405,6 +6445,171 @@ static int camss_init_pm_clks(struct camss *camss)
 	return 0;
 }
 
+static int camss_set_aon_cam_locked(struct camss *camss, bool enable)
+{
+	u32 hw_ver, old_val, val;
+	int ret;
+
+	if (!camss->cpas_top_base)
+		return -EOPNOTSUPP;
+
+	if (enable == camss->aon_enabled)
+		return 0;
+
+	if (enable) {
+		if (camss->stream_count > 0)
+			return -EBUSY;
+
+		if (camss->aon_cx_pd) {
+			ret = pm_runtime_resume_and_get(camss->aon_cx_pd);
+			if (ret < 0)
+				return ret;
+
+			ret = dev_pm_genpd_set_performance_state(
+				camss->aon_cx_pd,
+				RPMH_REGULATOR_LEVEL_LOW_SVS);
+			if (ret < 0)
+				goto err_cx_put;
+		}
+
+		ret = pm_runtime_resume_and_get(camss->dev);
+		if (ret < 0)
+			goto err_cx_perf;
+
+		clk_set_rate(camss->core_ahb_clk, CPAS_AHB_RATE_HZ);
+		ret = clk_prepare_enable(camss->core_ahb_clk);
+		if (ret < 0)
+			goto err_pm_put;
+
+		clk_set_rate(camss->cpas_ahb_clk, CPAS_AHB_RATE_HZ);
+		ret = clk_prepare_enable(camss->cpas_ahb_clk);
+		if (ret < 0)
+			goto err_disable_core_ahb;
+
+		clk_set_rate(camss->cpas_fast_ahb_clk, CPAS_FAST_AHB_RATE_HZ);
+		ret = clk_prepare_enable(camss->cpas_fast_ahb_clk);
+		if (ret < 0)
+			goto err_disable_ahb;
+
+		hw_ver = readl(camss->cpas_top_base + CPAS_TOP_HW_VERSION);
+		old_val = readl(camss->cpas_top_base +
+				CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+		writel(CPAS_TOP_AON_CAM_SEL_AON,
+		       camss->cpas_top_base + CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+		val = readl(camss->cpas_top_base +
+			    CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+
+		dev_info(camss->dev,
+			 "aon_cam=1 hw_ver=0x%08x sel_ctrl=0x%08x->0x%08x\n",
+			 hw_ver, old_val, val);
+
+		camss->aon_enabled = true;
+		return 0;
+	}
+
+	hw_ver = readl(camss->cpas_top_base + CPAS_TOP_HW_VERSION);
+	old_val = readl(camss->cpas_top_base +
+			CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+	writel(CPAS_TOP_AON_CAM_SEL_MAIN,
+	       camss->cpas_top_base + CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+	val = readl(camss->cpas_top_base + CPAS_TOP_MAIN_CAM_AON_CAM_SEL_CTRL);
+
+	dev_info(camss->dev,
+		 "aon_cam=0 hw_ver=0x%08x sel_ctrl=0x%08x->0x%08x\n",
+		 hw_ver, old_val, val);
+
+	clk_disable_unprepare(camss->cpas_fast_ahb_clk);
+	clk_disable_unprepare(camss->cpas_ahb_clk);
+	clk_disable_unprepare(camss->core_ahb_clk);
+	pm_runtime_put_sync(camss->dev);
+
+	if (camss->aon_cx_pd) {
+		dev_pm_genpd_set_performance_state(camss->aon_cx_pd, 0);
+		pm_runtime_put_sync(camss->aon_cx_pd);
+	}
+
+	camss->aon_enabled = false;
+	return 0;
+
+err_disable_ahb:
+	clk_disable_unprepare(camss->cpas_ahb_clk);
+err_disable_core_ahb:
+	clk_disable_unprepare(camss->core_ahb_clk);
+err_pm_put:
+	pm_runtime_put_sync(camss->dev);
+err_cx_perf:
+	if (camss->aon_cx_pd)
+		dev_pm_genpd_set_performance_state(camss->aon_cx_pd, 0);
+err_cx_put:
+	if (camss->aon_cx_pd)
+		pm_runtime_put_sync(camss->aon_cx_pd);
+	return ret;
+}
+
+int camss_stream_acquire(struct camss *camss)
+{
+	int ret = 0;
+
+	mutex_lock(&camss->aon_lock);
+	if (camss->aon_enabled)
+		ret = -EBUSY;
+	else
+		camss->stream_count++;
+	mutex_unlock(&camss->aon_lock);
+
+	return ret;
+}
+
+void camss_stream_release(struct camss *camss)
+{
+	mutex_lock(&camss->aon_lock);
+	if (camss->stream_count > 0)
+		camss->stream_count--;
+	mutex_unlock(&camss->aon_lock);
+}
+
+static ssize_t aon_cam_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct camss *camss = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&camss->aon_lock);
+	enabled = camss->aon_enabled;
+	mutex_unlock(&camss->aon_lock);
+
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t aon_cam_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	struct camss *camss = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	mutex_lock(&camss->aon_lock);
+	ret = camss_set_aon_cam_locked(camss, enable);
+	mutex_unlock(&camss->aon_lock);
+
+	return ret ? ret : count;
+}
+
+static DEVICE_ATTR_RW(aon_cam);
+
+static struct attribute *camss_aon_attrs[] = {
+	&dev_attr_aon_cam.attr,
+	NULL,
+};
+
+static const struct attribute_group camss_aon_attr_group = {
+	.attrs = camss_aon_attrs,
+};
+
 /*
  * camss_probe - Probe CAMSS platform device
  * @pdev: Pointer to CAMSS platform device
@@ -5422,8 +6627,10 @@ static int camss_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	camss->res = of_device_get_match_data(dev);
+	camss->ife680_pix = of_property_read_bool(dev->of_node, "qcom,ife680-pix");
 
 	atomic_set(&camss->ref_count, 0);
+	mutex_init(&camss->aon_lock);
 	camss->dev = dev;
 	platform_set_drvdata(pdev, camss);
 
@@ -5456,6 +6663,11 @@ static int camss_probe(struct platform_device *pdev)
 	if (!camss->vfe)
 		return -ENOMEM;
 
+	camss->cdm = camss_cdm_get(dev);
+	if (IS_ERR(camss->cdm))
+		return PTR_ERR(camss->cdm);
+
+
 	ret = camss_icc_get(camss);
 	if (ret < 0)
 		return ret;
@@ -5470,7 +6682,8 @@ static int camss_probe(struct platform_device *pdev)
 	if (ret < 0)
 		goto err_genpd_cleanup;
 
-	ret = dma_set_mask_and_coherent(dev, 0xffffffff);
+	/* The VFE write masters' DMA reach is per SoC. */
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(camss->res->dma_bits));
 	if (ret)
 		goto err_genpd_cleanup;
 
@@ -5525,6 +6738,16 @@ static int camss_probe(struct platform_device *pdev)
 		goto err_media_device_unregister;
 	}
 
+	if (camss->cpas_top_base) {
+		ret = devm_device_add_group(dev, &camss_aon_attr_group);
+		if (ret) {
+			dev_err(dev, "Failed to register aon_cam sysfs: %d\n",
+				ret);
+			v4l2_async_nf_unregister(&camss->notifier);
+			goto err_media_device_unregister;
+		}
+	}
+
 	return 0;
 
 err_media_device_unregister:
@@ -5562,6 +6785,11 @@ static void camss_remove(struct platform_device *pdev)
 {
 	struct camss *camss = platform_get_drvdata(pdev);
 
+	mutex_lock(&camss->aon_lock);
+	if (camss->aon_enabled)
+		camss_set_aon_cam_locked(camss, false);
+	mutex_unlock(&camss->aon_lock);
+
 	v4l2_async_nf_unregister(&camss->notifier);
 	v4l2_async_nf_cleanup(&camss->notifier);
 	camss_unregister_entities(camss);
@@ -5572,8 +6800,40 @@ static void camss_remove(struct platform_device *pdev)
 	camss_genpd_cleanup(camss);
 }
 
+static const struct camss_resources eliza_resources = {
+	.version = CAMSS_ELIZA,
+	.dma_bits = 32,
+	.csiphy_res = csiphy_res_eliza,
+	.csid_res = csid_res_eliza,
+	.vfe_res = vfe_res_eliza,
+	.icc_res = icc_res_eliza,
+	.icc_path_num = ARRAY_SIZE(icc_res_eliza),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_eliza),
+	.csid_num = ARRAY_SIZE(csid_res_eliza),
+	.vfe_num = ARRAY_SIZE(vfe_res_eliza),
+	.max_width = U16_MAX,
+};
+
+static const struct camss_resources kaanapali_resources = {
+	.version = CAMSS_KAANAPALI,
+	.dma_bits = 32,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_kaanapali,
+	.tpg_res = tpg_res_x1e80100,
+	.csid_res = csid_res_kaanapali,
+	.vfe_res = vfe_res_kaanapali,
+	.icc_res = icc_res_kaanapali,
+	.icc_path_num = ARRAY_SIZE(icc_res_kaanapali),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_kaanapali),
+	.tpg_num = ARRAY_SIZE(tpg_res_x1e80100),
+	.csid_num = ARRAY_SIZE(csid_res_kaanapali),
+	.vfe_num = ARRAY_SIZE(vfe_res_kaanapali),
+	.max_width = U16_MAX,
+};
+
 static const struct camss_resources msm8916_resources = {
 	.version = CAMSS_8x16,
+	.dma_bits = 32,
 	.csiphy_res = csiphy_res_8x16,
 	.csid_res = csid_res_8x16,
 	.ispif_res = &ispif_res_8x16,
@@ -5585,6 +6845,7 @@ static const struct camss_resources msm8916_resources = {
 
 static const struct camss_resources msm8939_resources = {
 	.version = CAMSS_8x39,
+	.dma_bits = 32,
 	.csiphy_res = csiphy_res_8x39,
 	.csid_res = csid_res_8x39,
 	.ispif_res = &ispif_res_8x39,
@@ -5596,6 +6857,7 @@ static const struct camss_resources msm8939_resources = {
 
 static const struct camss_resources msm8953_resources = {
 	.version = CAMSS_8x53,
+	.dma_bits = 32,
 	.icc_res = icc_res_8x53,
 	.icc_path_num = ARRAY_SIZE(icc_res_8x53),
 	.csiphy_res = csiphy_res_8x96,
@@ -5609,6 +6871,7 @@ static const struct camss_resources msm8953_resources = {
 
 static const struct camss_resources msm8996_resources = {
 	.version = CAMSS_8x96,
+	.dma_bits = 32,
 	.csiphy_res = csiphy_res_8x96,
 	.csid_res = csid_res_8x96,
 	.ispif_res = &ispif_res_8x96,
@@ -5620,6 +6883,7 @@ static const struct camss_resources msm8996_resources = {
 
 static const struct camss_resources qcm2290_resources = {
 	.version = CAMSS_2290,
+	.dma_bits = 32,
 	.pm_clks = { "top_ahb", "ahb", "axi" },
 	.csiphy_res = csiphy_res_2290,
 	.csid_res = csid_res_2290,
@@ -5631,8 +6895,22 @@ static const struct camss_resources qcm2290_resources = {
 	.vfe_num = ARRAY_SIZE(vfe_res_2290),
 };
 
+static const struct camss_resources sm6225_resources = {
+	.version = CAMSS_6225,
+	.dma_bits = 32,
+	.csiphy_res = csiphy_res_6225,
+	.csid_res = csid_res_6225,
+	.vfe_res = vfe_res_6225,
+	.icc_res = icc_res_2290,
+	.icc_path_num = ARRAY_SIZE(icc_res_2290),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_6225),
+	.csid_num = ARRAY_SIZE(csid_res_6225),
+	.vfe_num = ARRAY_SIZE(vfe_res_6225),
+};
+
 static const struct camss_resources qcs8300_resources = {
 	.version = CAMSS_8300,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_8775p,
 	.tpg_res = tpg_res_8775p,
@@ -5645,10 +6923,12 @@ static const struct camss_resources qcs8300_resources = {
 	.csid_num = ARRAY_SIZE(csid_res_8775p),
 	.vfe_num = ARRAY_SIZE(vfe_res_8775p),
 	.icc_path_num = ARRAY_SIZE(icc_res_sa8775p),
+	.max_width = U16_MAX,
 };
 
 static const struct camss_resources sa8775p_resources = {
 	.version = CAMSS_8775P,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_8775p,
 	.tpg_res = tpg_res_8775p,
@@ -5661,10 +6941,12 @@ static const struct camss_resources sa8775p_resources = {
 	.csid_num = ARRAY_SIZE(csid_res_8775p),
 	.vfe_num = ARRAY_SIZE(vfe_res_8775p),
 	.icc_path_num = ARRAY_SIZE(icc_res_sa8775p),
+	.max_width = U16_MAX,
 };
 
 static const struct camss_resources sdm660_resources = {
 	.version = CAMSS_660,
+	.dma_bits = 32,
 	.csiphy_res = csiphy_res_660,
 	.csid_res = csid_res_660,
 	.ispif_res = &ispif_res_660,
@@ -5676,6 +6958,7 @@ static const struct camss_resources sdm660_resources = {
 
 static const struct camss_resources sdm670_resources = {
 	.version = CAMSS_845,
+	.dma_bits = 32,
 	.csiphy_res = csiphy_res_670,
 	.csid_res = csid_res_670,
 	.vfe_res = vfe_res_670,
@@ -5686,6 +6969,7 @@ static const struct camss_resources sdm670_resources = {
 
 static const struct camss_resources sdm845_resources = {
 	.version = CAMSS_845,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_845,
 	.csid_res = csid_res_845,
@@ -5697,6 +6981,7 @@ static const struct camss_resources sdm845_resources = {
 
 static const struct camss_resources sm6150_resources = {
 	.version = CAMSS_6150,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_sm6150,
 	.csid_res = csid_res_sm6150,
@@ -5710,6 +6995,7 @@ static const struct camss_resources sm6150_resources = {
 
 static const struct camss_resources sm6350_resources = {
 	.version = CAMSS_6350,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_sm6350,
 	.csid_res = csid_res_sm6350,
@@ -5721,8 +7007,212 @@ static const struct camss_resources sm6350_resources = {
 	.vfe_num = ARRAY_SIZE(vfe_res_sm6350),
 };
 
+static const struct camss_subdev_resources csiphy_res_sm7250[] = {
+	/* CSIPHY0 */
+	{
+		.regulators = {
+			{ .supply = "refgen", .init_load_uA = 0 },
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+		},
+		.clock = { "csiphy0", "csiphy0_timer" },
+		.clock_rate = { { 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy0" },
+		.interrupt = { "csiphy0" },
+		.csiphy = {
+			.id = 0,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY1 */
+	{
+		.regulators = {
+			{ .supply = "refgen", .init_load_uA = 0 },
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+		},
+		.clock = { "csiphy1", "csiphy1_timer" },
+		.clock_rate = { { 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy1" },
+		.interrupt = { "csiphy1" },
+		.csiphy = {
+			.id = 1,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY2 */
+	{
+		.regulators = {
+			{ .supply = "refgen", .init_load_uA = 0 },
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+		},
+		.clock = { "csiphy2", "csiphy2_timer" },
+		.clock_rate = { { 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy2" },
+		.interrupt = { "csiphy2" },
+		.csiphy = {
+			.id = 2,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+	/* CSIPHY3 */
+	{
+		.regulators = {
+			{ .supply = "refgen", .init_load_uA = 0 },
+			{ .supply = "vdda-phy", .init_load_uA = 0 },
+		},
+		.clock = { "csiphy3", "csiphy3_timer" },
+		.clock_rate = { { 400000000 },
+				{ 300000000 } },
+		.reg = { "csiphy3" },
+		.interrupt = { "csiphy3" },
+		.csiphy = {
+			.id = 3,
+			.hw_ops = &csiphy_ops_3ph_1_0,
+			.formats = &csiphy_formats_sdm845
+		}
+	},
+};
+
+static const struct camss_subdev_resources csid_res_sm7250[] = {
+	/* CSID0 */
+	{
+		.regulators = {},
+		.clock = { "vfe0_csid", "vfe0_cphy_rx", "vfe0" },
+		.clock_rate = { { 300000000, 384000000, 400000000 }, { 0 },
+				{ 320000000, 404000000, 480000000, 600000000 } },
+		.reg = { "csid0" },
+		.interrupt = { "csid0" },
+		.csid = {
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID1 */
+	{
+		.regulators = {},
+		.clock = { "vfe1_csid", "vfe1_cphy_rx", "vfe1" },
+		.clock_rate = { { 300000000, 384000000, 400000000 }, { 0 },
+				{ 320000000, 404000000, 480000000, 600000000 } },
+		.reg = { "csid1" },
+		.interrupt = { "csid1" },
+		.csid = {
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	},
+	/* CSID lite */
+	{
+		.regulators = {},
+		.clock = { "vfe_lite_csid", "vfe_lite_cphy_rx", "vfe_lite" },
+		.clock_rate = { { 300000000, 384000000, 400000000 }, { 0 },
+				{ 320000000, 404000000, 480000000, 600000000 } },
+		.reg = { "csid_lite" },
+		.interrupt = { "csid_lite" },
+		.csid = {
+			.is_lite = true,
+			.hw_ops = &csid_ops_gen2,
+			.parent_dev_ops = &vfe_parent_dev_ops,
+			.formats = &csid_formats_gen2
+		}
+	}
+};
+
+static const struct camss_subdev_resources vfe_res_sm7250[] = {
+	/* VFE0 */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi", "cpas_ahb", "gcc_axi_hf", "vfe0",
+			   "vfe0_axi", "vfe0_cphy_rx" },
+		.clock_rate = { { 0 }, { 19200000 }, { 0 },
+				{ 380000000, 510000000, 637000000, 760000000 },
+				{ 0 }, { 0 } },
+		.reg = { "vfe0" },
+		.interrupt = { "vfe0" },
+		.vfe = {
+			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "ife0",
+			.cdm_base = 0xaf000,
+			/* VFE 1.7: PM (bit 5) and BUS_MISR (bit 6) not reset. */
+			.global_reset_keep = BIT(5) | BIT(6),
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE1 */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi", "cpas_ahb", "gcc_axi_hf", "vfe1",
+			   "vfe1_axi", "vfe1_cphy_rx" },
+		.clock_rate = { { 0 }, { 19200000 }, { 0 },
+				{ 380000000, 510000000, 637000000, 760000000 },
+				{ 0 }, { 0 } },
+		.reg = { "vfe1" },
+		.interrupt = { "vfe1" },
+		.vfe = {
+			.line_num = 3,
+			.has_pd = true,
+			.pd_name = "ife1",
+			.cdm_base = 0xb6000,
+			/* VFE 1.7: PM (bit 5) and BUS_MISR (bit 6) not reset. */
+			.global_reset_keep = BIT(5) | BIT(6),
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+	/* VFE lite */
+	{
+		.regulators = {},
+		.clock = { "camnoc_axi", "cpas_ahb", "gcc_axi_hf", "vfe_lite", "vfe_lite_cphy_rx" },
+		.clock_rate = { { 0 }, { 19200000 }, { 0 },
+				{ 320000000, 404000000, 480000000, 600000000 },
+				{ 0 } },
+		.reg = { "vfe_lite" },
+		.interrupt = { "vfe_lite" },
+		.vfe = {
+			.is_lite = true,
+			.cdm_base = 0xc4000,
+			/* VFE 1.7: PM (bit 5) and BUS_MISR (bit 6) not reset. */
+			.global_reset_keep = BIT(5) | BIT(6),
+			.line_num = 4,
+			.hw_ops = &vfe_ops_170,
+			.formats_rdi = &vfe_formats_rdi_845,
+			.formats_pix = &vfe_formats_pix_845
+		}
+	},
+};
+
+static const struct camss_resources sm7250_resources = {
+	/*
+	 * Lito is VFE 1.7.5 / CSID 1.7.5 with separate CSID register blocks,
+	 * not the Titan 480 layout (CAMSS_8250) where CSID lives inside VFE.
+	 */
+	.version = CAMSS_6350,
+	/* The lito VFE only drives buffers below 2G. */
+	.dma_bits = 31,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_sm7250,
+	.csid_res = csid_res_sm7250,
+	.vfe_res = vfe_res_sm7250,
+	.icc_res = NULL,
+	.icc_path_num = 0,
+	.csiphy_num = ARRAY_SIZE(csiphy_res_sm7250),
+	.csid_num = ARRAY_SIZE(csid_res_sm7250),
+	.vfe_num = ARRAY_SIZE(vfe_res_sm7250),
+};
+
 static const struct camss_resources sm8250_resources = {
 	.version = CAMSS_8250,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_8250,
 	.csid_res = csid_res_8250,
@@ -5734,8 +7224,23 @@ static const struct camss_resources sm8250_resources = {
 	.vfe_num = ARRAY_SIZE(vfe_res_8250),
 };
 
+static const struct camss_resources sm8350_resources = {
+	.version = CAMSS_8350,
+	.dma_bits = 32,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_8250,
+	.csid_res = csid_res_8350,
+	.vfe_res = vfe_res_8350,
+	.icc_res = icc_res_sm8250,
+	.icc_path_num = ARRAY_SIZE(icc_res_sm8250),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_8250),
+	.csid_num = ARRAY_SIZE(csid_res_8350),
+	.vfe_num = ARRAY_SIZE(vfe_res_8350),
+};
+
 static const struct camss_resources sc8280xp_resources = {
 	.version = CAMSS_8280XP,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_sc8280xp,
 	.csid_res = csid_res_sc8280xp,
@@ -5750,6 +7255,7 @@ static const struct camss_resources sc8280xp_resources = {
 
 static const struct camss_resources sc7280_resources = {
 	.version = CAMSS_7280,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_7280,
 	.csid_res = csid_res_7280,
@@ -5761,8 +7267,100 @@ static const struct camss_resources sc7280_resources = {
 	.vfe_num = ARRAY_SIZE(vfe_res_7280),
 };
 
+
+/*
+ * SM8475 (Waipio) camera subsystem.  The CSID/VFE blocks are the 680
+ * generation also used by X1E.  Keep this table separate from X1E: the
+ * instance count, register layout and clock names are board-visible and
+ * must not be inferred from a different SoC.
+ *
+ * The CSIPHY lane programming is the vendor's own 2.1.3 table, recovered from
+ * the shipped camera.ko (csiphy_2ph_v2_1_3_reg) and stored as
+ * lane_regs_sm8475 in camss-csiphy-3ph-1-0.c.  It replaces an earlier bring-up
+ * assumption that reused the 2.1.2 table: the vendor sequences in fact match
+ * upstream x1e80100's table, whose skew-calibration records the driver skips.
+ */
+#define SM8475_CSIPHY(_n) { \
+	.regulators = { \
+		{ .supply = "vdda-phy", .init_load_uA = 88000 }, \
+		{ .supply = "vdda-pll", .init_load_uA = 17800 }, \
+	}, \
+	.clock = { "csiphy" #_n, "csiphy" #_n "_timer" }, \
+	.clock_rate = { { 400000000, 480000000 }, { 400000000 } }, \
+	.reg = { "csiphy" #_n }, .interrupt = { "csiphy" #_n }, \
+	.csiphy = { .id = _n, .hw_ops = &csiphy_ops_3ph_1_0, \
+		.formats = &csiphy_formats_sdm845 }, \
+}
+
+static const struct camss_subdev_resources csiphy_res_sm8475[] = {
+	SM8475_CSIPHY(0), SM8475_CSIPHY(1), SM8475_CSIPHY(2),
+	SM8475_CSIPHY(3), SM8475_CSIPHY(4), SM8475_CSIPHY(5),
+};
+
+#define SM8475_CSID(_n) { \
+	.clock = { "csid", "csiphy_rx" }, \
+	.clock_rate = { { 400000000, 480000000 }, \
+			{ 400000000, 480000000 } }, \
+	.reg = { "csid" #_n }, .interrupt = { "csid" #_n }, \
+	.csid = { .parent_dev_ops = &vfe_parent_dev_ops, \
+		.hw_ops = &csid_ops_680, .formats = &csid_formats_gen2 }, \
+}
+
+static const struct camss_subdev_resources csid_res_sm8475[] = {
+	SM8475_CSID(0), SM8475_CSID(1), SM8475_CSID(2),
+};
+
+#define SM8475_VFE(_n, _lite) { \
+	.clock = { "gcc_axi_hf", "camnoc_rt_axi", "cpas_ahb", \
+			   "cpas_fast_ahb", _lite ? "cpas_ife_lite" : "cpas_vfe" #_n, \
+			   _lite ? "vfe_lite_ahb" : "vfe" #_n "_fast_ahb", \
+			   _lite ? "vfe_lite" : "vfe" #_n }, \
+	.clock_rate = { { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, \
+			{ 0 }, \
+			{ 432000000, 594000000, 675000000, 727000000 } }, \
+	.reg = { _lite ? "vfe_lite" #_n : "vfe" #_n }, \
+	.interrupt = { _lite ? "vfe_lite" #_n : "vfe" #_n }, \
+	.vfe = { .line_num = 4, .is_lite = _lite, \
+		.has_pd = !_lite, .pd_name = _lite ? NULL : "ife" #_n, \
+		.hw_ops = &vfe_ops_680, .formats_rdi = &vfe_formats_rdi_845, \
+		.formats_pix = &vfe_formats_pix_845 }, \
+}
+
+static const struct camss_subdev_resources vfe_res_sm8475[] = {
+	SM8475_VFE(0, false), SM8475_VFE(1, false), SM8475_VFE(2, false),
+};
+
+static const struct resources_icc icc_res_sm8475[] = {
+	{ .name = "cam_ahb", .icc_bw_tbl = { .avg = 2097152, .peak = 2097152 } },
+	{ .name = "cam_hf_mnoc", .icc_bw_tbl = { .avg = 2097152, .peak = 2097152 } },
+};
+
+static const struct resources_wrapper csid_wrapper_res_sm8475 = {
+	.reg = "csid_wrapper",
+};
+
+static const struct camss_resources sm8475_resources = {
+	.version = CAMSS_SM8475,
+	.dma_bits = 32,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_sm8475,
+	.csid_res = csid_res_sm8475,
+	.vfe_res = vfe_res_sm8475,
+	.csid_wrapper_res = &csid_wrapper_res_sm8475,
+	.icc_res = icc_res_sm8475,
+	.icc_path_num = ARRAY_SIZE(icc_res_sm8475),
+	.csiphy_num = ARRAY_SIZE(csiphy_res_sm8475),
+	.csid_num = ARRAY_SIZE(csid_res_sm8475),
+	.vfe_num = ARRAY_SIZE(vfe_res_sm8475),
+};
+
+#undef SM8475_VFE
+#undef SM8475_CSID
+#undef SM8475_CSIPHY
+
 static const struct camss_resources sm8550_resources = {
 	.version = CAMSS_8550,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_8550,
 	.csid_res = csid_res_8550,
@@ -5773,10 +7371,12 @@ static const struct camss_resources sm8550_resources = {
 	.csiphy_num = ARRAY_SIZE(csiphy_res_8550),
 	.csid_num = ARRAY_SIZE(csid_res_8550),
 	.vfe_num = ARRAY_SIZE(vfe_res_8550),
+	.max_width = U16_MAX,
 };
 
 static const struct camss_resources sm8650_resources = {
 	.version = CAMSS_8650,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_sm8650,
 	.csid_res = csid_res_sm8650,
@@ -5787,10 +7387,29 @@ static const struct camss_resources sm8650_resources = {
 	.csiphy_num = ARRAY_SIZE(csiphy_res_sm8650),
 	.csid_num = ARRAY_SIZE(csid_res_sm8650),
 	.vfe_num = ARRAY_SIZE(vfe_res_sm8650),
+	.max_width = U16_MAX,
+};
+
+static const struct camss_resources sm8750_resources = {
+	.version = CAMSS_8750,
+	.dma_bits = 32,
+	.pd_name = "top",
+	.csiphy_res = csiphy_res_kaanapali,
+	.tpg_res = tpg_res_x1e80100,
+	.csid_res = csid_res_sm8750,
+	.vfe_res = vfe_res_kaanapali,
+	.icc_res = icc_res_sm8750,
+	.csiphy_num = ARRAY_SIZE(csiphy_res_kaanapali),
+	.tpg_num = ARRAY_SIZE(tpg_res_x1e80100),
+	.csid_num = ARRAY_SIZE(csid_res_sm8750),
+	.vfe_num = ARRAY_SIZE(vfe_res_kaanapali),
+	.icc_path_num = ARRAY_SIZE(icc_res_sm8750),
+	.max_width = U16_MAX,
 };
 
 static const struct camss_resources x1e80100_resources = {
 	.version = CAMSS_X1E80100,
+	.dma_bits = 32,
 	.pd_name = "top",
 	.csiphy_res = csiphy_res_x1e80100,
 	.tpg_res = tpg_res_x1e80100,
@@ -5806,6 +7425,8 @@ static const struct camss_resources x1e80100_resources = {
 };
 
 static const struct of_device_id camss_dt_match[] = {
+	{ .compatible = "qcom,eliza-camss", .data = &eliza_resources },
+	{ .compatible = "qcom,kaanapali-camss", .data = &kaanapali_resources },
 	{ .compatible = "qcom,msm8916-camss", .data = &msm8916_resources },
 	{ .compatible = "qcom,msm8939-camss", .data = &msm8939_resources },
 	{ .compatible = "qcom,msm8953-camss", .data = &msm8953_resources },
@@ -5819,10 +7440,15 @@ static const struct of_device_id camss_dt_match[] = {
 	{ .compatible = "qcom,sdm670-camss", .data = &sdm670_resources },
 	{ .compatible = "qcom,sdm845-camss", .data = &sdm845_resources },
 	{ .compatible = "qcom,sm6150-camss", .data = &sm6150_resources },
+	{ .compatible = "qcom,sm6225-camss", .data = &sm6225_resources },
 	{ .compatible = "qcom,sm6350-camss", .data = &sm6350_resources },
+	{ .compatible = "qcom,sm7250-camss", .data = &sm7250_resources },
 	{ .compatible = "qcom,sm8250-camss", .data = &sm8250_resources },
+	{ .compatible = "qcom,sm8350-camss", .data = &sm8350_resources },
 	{ .compatible = "qcom,sm8550-camss", .data = &sm8550_resources },
+	{ .compatible = "qcom,sm8475-camss", .data = &sm8475_resources },
 	{ .compatible = "qcom,sm8650-camss", .data = &sm8650_resources },
+	{ .compatible = "qcom,sm8750-camss", .data = &sm8750_resources },
 	{ .compatible = "qcom,x1e80100-camss", .data = &x1e80100_resources },
 	{ .compatible = "qcom,glymur-camss", .data = &x1e80100_resources },
 	{ }
@@ -5830,17 +7456,26 @@ static const struct of_device_id camss_dt_match[] = {
 
 MODULE_DEVICE_TABLE(of, camss_dt_match);
 
+static void camss_cdm_clk_release(struct camss *camss)
+{
+	if (camss->cdm_clk_held) {
+		camss_cdm_clk_put(camss->cdm);
+		camss->cdm_clk_held = false;
+	}
+}
+
 static int __maybe_unused camss_runtime_suspend(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
-	int i;
-	int ret;
+	int ret = 0;
 
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i], 0, 0);
-		if (ret)
-			return ret;
-	}
+	/* camss_genpd_notify() drops the votes with TITAN_TOP. */
+	if (!camss->icc_follows_genpd)
+		ret = camss_icc_set(camss, false);
+
+	camss_cdm_clk_release(camss);
+	if (ret)
+		return ret;
 
 #if IS_ENABLED(CONFIG_PM_CLK)
 	return pm_clk_suspend(dev);
@@ -5852,8 +7487,6 @@ static int __maybe_unused camss_runtime_suspend(struct device *dev)
 static int __maybe_unused camss_runtime_resume(struct device *dev)
 {
 	struct camss *camss = dev_get_drvdata(dev);
-	const struct resources_icc *icc_res = camss->res->icc_res;
-	int i;
 	int ret;
 
 #if IS_ENABLED(CONFIG_PM_CLK)
@@ -5862,15 +7495,18 @@ static int __maybe_unused camss_runtime_resume(struct device *dev)
 		return ret;
 #endif
 
-	for (i = 0; i < camss->res->icc_path_num; i++) {
-		ret = icc_set_bw(camss->icc_path[i],
-				 icc_res[i].icc_bw_tbl.avg,
-				 icc_res[i].icc_bw_tbl.peak);
+	if (!IS_ERR_OR_NULL(camss->cdm) && !camss->cdm_clk_held) {
+		ret = camss_cdm_clk_get(camss->cdm);
 		if (ret)
 			return ret;
+		camss->cdm_clk_held = true;
 	}
 
-	return 0;
+	ret = camss_icc_set(camss, true);
+	if (ret)
+		camss_cdm_clk_release(camss);
+
+	return ret;
 }
 
 static const struct dev_pm_ops camss_pm_ops = {

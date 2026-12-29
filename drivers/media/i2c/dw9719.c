@@ -10,6 +10,7 @@
 
 #include <linux/delay.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/types.h>
@@ -45,6 +46,14 @@
 #define DW9719_INFO			CCI_REG8(0)
 #define DW9719_ID			0xF1
 #define DW9761_ID			0xF4
+/* The JD5516W has the DW9719 register layout. */
+#define JD5516W_ID			0xF2
+/*
+ * Unnamed part in the OnePlus 15 front camera module. It has the DW9719
+ * position and status registers but no VCM_FREQ register, and its vendor
+ * driver only ever writes positions to it.
+ */
+#define DW9719_EB_ID			0xEB
 
 #define DW9719_CONTROL			CCI_REG8(2)
 #define DW9719_STANDBY			0x00
@@ -53,8 +62,9 @@
 
 #define DW9719_VCM_CURRENT		CCI_REG16(3)
 
-#define DW9719_STATUS			CCI_REG16(5)
+#define DW9719_STATUS			CCI_REG8(5)
 #define DW9719_STATUS_BUSY		BIT(0)
+#define DW9719_BUSY_TIMEOUT_US		100000
 
 #define DW9719_MODE			CCI_REG8(6)
 #define DW9719_MODE_SAC_SHIFT		4
@@ -72,20 +82,34 @@
 #define DW9800K_MODE_SAC_SHIFT		6
 #define DW9800K_DEFAULT_VCM_FREQ		0x10
 
+/*
+ * The GT9772 has the DW9761 register layout behind an advanced mode, which a
+ * key written to its own register opens. Its SAC field starts at bit 5.
+ */
+#define GT9772_ADVANCED_MODE		CCI_REG8(0xed)
+#define GT9772_ADVANCED_MODE_KEY	0xab
+#define GT9772_MODE_SAC_SHIFT		5
+#define GT9772_MODE_LOW_BITS		0x04
+#define GT9772_DEFAULT_SAC		4
+#define GT9772_DEFAULT_VCM_FREQ		0x01
+#define GT9772_DEFAULT_VCM_PRELOAD	0x6f
+
 #define to_dw9719_device(x) container_of(x, struct dw9719_device, sd)
 
 enum dw9719_model {
 	DW9718S,
 	DW9719,
+	DW9719_EB,
 	DW9761,
 	DW9800K,
+	GT9772,
 };
 
 struct dw9719_device {
 	struct v4l2_subdev sd;
 	struct device *dev;
 	struct regmap *regmap;
-	struct regulator *regulator;
+	struct regulator_bulk_data supplies[2];
 	enum dw9719_model model;
 	u32 mode_low_bits;
 	u32 sac_mode;
@@ -107,7 +131,8 @@ static int dw9719_power_down(struct dw9719_device *dw9719)
 	 */
 	if (cci_write(dw9719->regmap, reg_pwr, DW9719_SHUTDOWN, NULL))
 		dev_err(dw9719->dev, "Error writing to power register\n");
-	return regulator_disable(dw9719->regulator);
+	return regulator_bulk_disable(ARRAY_SIZE(dw9719->supplies),
+				      dw9719->supplies);
 }
 
 static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
@@ -117,7 +142,8 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 	int ret;
 	int err;
 
-	ret = regulator_enable(dw9719->regulator);
+	ret = regulator_bulk_enable(ARRAY_SIZE(dw9719->supplies),
+				    dw9719->supplies);
 	if (ret)
 		return ret;
 
@@ -144,20 +170,28 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 			dw9719->sac_mode = DW9800K_DEFAULT_SAC;
 			dw9719->vcm_freq = DW9800K_DEFAULT_VCM_FREQ;
 			goto props;
+		case GT9772:
+			dw9719->sac_mode = GT9772_DEFAULT_SAC;
+			dw9719->vcm_freq = GT9772_DEFAULT_VCM_FREQ;
+			goto props;
 		default:
 			break;
 		}
 
 		ret = cci_read(dw9719->regmap, DW9719_INFO, &val, NULL);
 		if (ret < 0)
-			return ret;
+			goto err_regulator_disable;
 
 		switch (val) {
 		case DW9719_ID:
+		case JD5516W_ID:
 			dw9719->model = DW9719;
 			dw9719->mode_low_bits = 0x00;
 			dw9719->sac_mode = DW9719_DEFAULT_SAC;
 			dw9719->vcm_freq = DW9719_DEFAULT_VCM_FREQ;
+			break;
+		case DW9719_EB_ID:
+			dw9719->model = DW9719_EB;
 			break;
 		case DW9761_ID:
 			dw9719->model = DW9761;
@@ -168,7 +202,8 @@ static int dw9719_power_up(struct dw9719_device *dw9719, bool detect)
 		default:
 			dev_err(dw9719->dev,
 				"Error unknown device id 0x%02llx\n", val);
-			return -ENXIO;
+			ret = -ENXIO;
+			goto err_regulator_disable;
 		}
 
 props:
@@ -194,6 +229,15 @@ props:
 			  dw9719->sac_mode << DW9800K_MODE_SAC_SHIFT, &ret);
 		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
 		break;
+	case GT9772:
+		cci_write(dw9719->regmap, GT9772_ADVANCED_MODE,
+			  GT9772_ADVANCED_MODE_KEY, &ret);
+		cci_write(dw9719->regmap, DW9719_MODE, GT9772_MODE_LOW_BITS |
+			  (dw9719->sac_mode << GT9772_MODE_SAC_SHIFT), &ret);
+		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+		cci_write(dw9719->regmap, DW9761_VCM_PRELOAD,
+			  GT9772_DEFAULT_VCM_PRELOAD, &ret);
+		break;
 	case DW9718S:
 		/* Datasheet says [OCP/UVLO] should be disabled below 2.5V */
 		dw9719->sac_mode &= DW9718S_CONTROL_SAC_MASK;
@@ -216,18 +260,52 @@ props:
 		cci_write(dw9719->regmap, DW9719_MODE, dw9719->mode_low_bits |
 				  (dw9719->sac_mode << DW9719_MODE_SAC_SHIFT), &ret);
 		cci_write(dw9719->regmap, DW9719_VCM_FREQ, dw9719->vcm_freq, &ret);
+		break;
+	case DW9719_EB:
+		break;
 	}
 
 	if (ret)
 		dw9719_power_down(dw9719);
 
 	return ret;
+
+err_regulator_disable:
+	regulator_bulk_disable(ARRAY_SIZE(dw9719->supplies), dw9719->supplies);
+	return ret;
+}
+
+/*
+ * A position written while the lens is still moving is dropped, so wait for
+ * the previous move to finish. Only the DW9719 register layout has the flag.
+ */
+static int dw9719_wait_idle(struct dw9719_device *dw9719)
+{
+	u64 status;
+	int ret, err;
+
+	if (dw9719->model != DW9719 && dw9719->model != DW9719_EB &&
+	    dw9719->model != DW9761)
+		return 0;
+
+	ret = read_poll_timeout(cci_read, err,
+				err || !(status & DW9719_STATUS_BUSY),
+				500, DW9719_BUSY_TIMEOUT_US, false,
+				dw9719->regmap, DW9719_STATUS, &status, NULL);
+
+	return err ?: ret;
 }
 
 static int dw9719_t_focus_abs(struct dw9719_device *dw9719, s32 value)
 {
 	u32 reg = dw9719->model == DW9718S ? DW9718S_VCM_CURRENT
 					   : DW9719_VCM_CURRENT;
+	int ret;
+
+	ret = dw9719_wait_idle(dw9719);
+	if (ret)
+		return ret;
+
 	return cci_write(dw9719->regmap, reg, value, NULL);
 }
 
@@ -259,21 +337,37 @@ static const struct v4l2_ctrl_ops dw9719_ctrl_ops = {
 	.s_ctrl = dw9719_set_ctrl,
 };
 
-static int dw9719_suspend(struct device *dev)
+/* Move the lens in steps: a sudden jump makes it knock */
+static int dw9719_ramp(struct dw9719_device *dw9719, int from, int to)
 {
-	struct v4l2_subdev *sd = dev_get_drvdata(dev);
-	struct dw9719_device *dw9719 = to_dw9719_device(sd);
+	int val = from;
 	int ret;
-	int val;
 
-	for (val = dw9719->ctrls.focus->val; val >= 0;
-	     val -= DW9719_CTRL_STEPS) {
+	while (val != to) {
+		if (abs(to - val) > DW9719_CTRL_STEPS)
+			val += to > val ? DW9719_CTRL_STEPS : -DW9719_CTRL_STEPS;
+		else
+			val = to;
+
 		ret = dw9719_t_focus_abs(dw9719, val);
 		if (ret)
 			return ret;
 
 		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
 	}
+
+	return 0;
+}
+
+static int dw9719_suspend(struct device *dev)
+{
+	struct v4l2_subdev *sd = dev_get_drvdata(dev);
+	struct dw9719_device *dw9719 = to_dw9719_device(sd);
+	int ret;
+
+	ret = dw9719_ramp(dw9719, dw9719->ctrls.focus->val, 0);
+	if (ret)
+		return ret;
 
 	return dw9719_power_down(dw9719);
 }
@@ -283,21 +377,26 @@ static int dw9719_resume(struct device *dev)
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct dw9719_device *dw9719 = to_dw9719_device(sd);
 	int current_focus = dw9719->ctrls.focus->val;
+	u64 pos = 0;
 	int ret;
-	int val;
 
 	ret = dw9719_power_up(dw9719, false);
 	if (ret)
 		return ret;
 
-	for (val = current_focus % DW9719_CTRL_STEPS; val < current_focus;
-	     val += DW9719_CTRL_STEPS) {
-		ret = dw9719_t_focus_abs(dw9719, val);
-		if (ret)
-			goto err_power_down;
-
-		usleep_range(DW9719_CTRL_DELAY_US, DW9719_CTRL_DELAY_US + 10);
+	/*
+	 * The DW9719 class parts leave SHUTDOWN holding the lens mid-travel
+	 * (0x200) by themselves: ramp from there, not from zero.
+	 */
+	if (dw9719->model == DW9719 || dw9719->model == DW9719_EB) {
+		if (cci_read(dw9719->regmap, DW9719_VCM_CURRENT, &pos, NULL) ||
+		    pos > DW9719_MAX_FOCUS_POS)
+			pos = 0;
 	}
+
+	ret = dw9719_ramp(dw9719, pos, current_focus);
+	if (ret)
+		goto err_power_down;
 
 	return 0;
 
@@ -367,10 +466,13 @@ static int dw9719_probe(struct i2c_client *client)
 
 	dw9719->dev = &client->dev;
 
-	dw9719->regulator = devm_regulator_get(&client->dev, "vdd");
-	if (IS_ERR(dw9719->regulator))
-		return dev_err_probe(&client->dev, PTR_ERR(dw9719->regulator),
-				     "getting regulator\n");
+	/* Boards that do not switch the I/O supply get a dummy one */
+	dw9719->supplies[0].supply = "vdd";
+	dw9719->supplies[1].supply = "vio";
+	ret = devm_regulator_bulk_get(&client->dev, ARRAY_SIZE(dw9719->supplies),
+				      dw9719->supplies);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "getting regulators\n");
 
 	v4l2_i2c_subdev_init(&dw9719->sd, client, &dw9719_ops);
 	dw9719->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
@@ -444,6 +546,7 @@ static const struct i2c_device_id dw9719_id_table[] = {
 	{ .name = "dw9719", .driver_data = (kernel_ulong_t)DW9719 },
 	{ .name = "dw9761", .driver_data = (kernel_ulong_t)DW9761 },
 	{ .name = "dw9800k", .driver_data = (kernel_ulong_t)DW9800K },
+	{ .name = "gt9772", .driver_data = (kernel_ulong_t)GT9772 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, dw9719_id_table);
@@ -453,6 +556,7 @@ static const struct of_device_id dw9719_of_table[] = {
 	{ .compatible = "dongwoon,dw9719", .data = (const void *)DW9719 },
 	{ .compatible = "dongwoon,dw9761", .data = (const void *)DW9761 },
 	{ .compatible = "dongwoon,dw9800k", .data = (const void *)DW9800K },
+	{ .compatible = "giantec,gt9772", .data = (const void *)GT9772 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, dw9719_of_table);

@@ -11,6 +11,8 @@
 #define QC_MSM_CAMSS_H
 
 #include <linux/device.h>
+#include <linux/mutex.h>
+#include <linux/pm_qos.h>
 #include <linux/types.h>
 #include <media/v4l2-async.h>
 #include <media/v4l2-device.h>
@@ -83,7 +85,9 @@ enum camss_version {
 	CAMSS_660,
 	CAMSS_2290,
 	CAMSS_6150,
+	CAMSS_6225,
 	CAMSS_6350,
+	CAMSS_7250,
 	CAMSS_7280,
 	CAMSS_8x16,
 	CAMSS_8x39,
@@ -92,10 +96,15 @@ enum camss_version {
 	CAMSS_8250,
 	CAMSS_8280XP,
 	CAMSS_8300,
+	CAMSS_8350,
 	CAMSS_845,
 	CAMSS_8550,
+	CAMSS_SM8475,
 	CAMSS_8650,
+	CAMSS_8750,
 	CAMSS_8775P,
+	CAMSS_ELIZA,
+	CAMSS_KAANAPALI,
 	CAMSS_X1E80100,
 };
 
@@ -106,6 +115,8 @@ enum icc_count {
 
 struct camss_resources {
 	enum camss_version version;
+	/* DMA address bits the VFE write masters can drive. */
+	u8 dma_bits;
 	const char *pd_name;
 	const char *pm_clks[CAMSS_RES_MAX];
 	const struct camss_subdev_resources *csiphy_res;
@@ -120,9 +131,16 @@ struct camss_resources {
 	const unsigned int tpg_num;
 	const unsigned int csid_num;
 	const unsigned int vfe_num;
+	/* The widest frame the pipeline takes, if more than 8191 */
+	const unsigned int max_width;
 };
 
+struct camss_cdm;
+
 struct camss {
+	struct camss_cdm *cdm;
+	/* CAMSS holds the CDM clocks while it is runtime active. */
+	bool cdm_clk_held;
 	struct v4l2_device v4l2_dev;
 	struct v4l2_async_notifier notifier;
 	struct media_device media_dev;
@@ -134,13 +152,24 @@ struct camss {
 	struct vfe_device *vfe;
 	void __iomem *csid_wrapper_base;
 	void __iomem *top_base;
+	void __iomem *cpas_top_base;
+	struct clk *core_ahb_clk;
+	struct clk *cpas_ahb_clk;
+	struct clk *cpas_fast_ahb_clk;
+	struct device *aon_cx_pd;
+	struct mutex aon_lock;
+	unsigned int stream_count;
+	bool aon_enabled;
 	atomic_t ref_count;
 	int genpd_num;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	struct notifier_block genpd_nb;
+	bool icc_follows_genpd;
 	struct icc_path *icc_path[ICC_SM8250_COUNT];
 	const struct camss_resources *res;
 	bool legacy_phy;
+	bool ife680_pix;
 };
 
 struct camss_camera_interface {
@@ -166,13 +195,21 @@ struct parent_dev_ops {
 	void __iomem *(*get_base_address)(struct camss *camss, int id);
 };
 
+#define CAMSS_FRAME_MAX_WIDTH		8191
+
+/* The widest frame the pipeline takes */
+static inline u32 camss_max_width(const struct camss *camss)
+{
+	return camss->res->max_width ?: CAMSS_FRAME_MAX_WIDTH;
+}
+
 void camss_add_clock_margin(u64 *rate);
 int camss_enable_clocks(int nclocks, struct camss_clock *clock,
 			struct device *dev);
 void camss_disable_clocks(int nclocks, struct camss_clock *clock);
 struct media_pad *camss_find_sensor_pad(struct media_entity *entity);
 s64 camss_get_link_freq(struct media_entity *entity, unsigned int bpp,
-			unsigned int lanes);
+			unsigned int lanes, const bool cphy);
 int camss_get_pixel_clock(struct media_entity *entity, u64 *pixel_clock);
 int camss_pm_domain_on(struct camss *camss, int id);
 void camss_pm_domain_off(struct camss *camss, int id);
@@ -182,5 +219,9 @@ void camss_delete(struct camss *camss);
 void camss_buf_done(struct camss *camss, int hw_id, int port_id);
 void camss_reg_update(struct camss *camss, int hw_id,
 		      int port_id, bool is_clear);
+void camss_addr_update(struct camss *camss, int hw_id,
+		       int port_id, bool is_clear);
+int camss_stream_acquire(struct camss *camss);
+void camss_stream_release(struct camss *camss);
 
 #endif /* QC_MSM_CAMSS_H */
