@@ -661,6 +661,10 @@ static const struct of_device_id ipa_match[] = {
 		.data		= &ipa_data_v4_7,
 	},
 	{
+		.compatible	= "qcom,sm7250-ipa",
+		.data		= &ipa_data_v4_7_sm7250,
+	},
+	{
 		.compatible	= "qcom,sm8350-ipa",
 		.data		= &ipa_data_v4_9,
 	},
@@ -671,6 +675,14 @@ static const struct of_device_id ipa_match[] = {
 	{
 		.compatible	= "qcom,sdx65-ipa",
 		.data		= &ipa_data_v5_0,
+	},
+	{
+		.compatible	= "qcom,kaanapali-ipa",
+		.data		= &ipa_data_v5_5_kaanapali,
+	},
+	{
+		.compatible	= "qcom,sm8450-ipa",
+		.data		= &ipa_data_v5_1,
 	},
 	{
 		.compatible	= "qcom,milos-ipa",
@@ -849,6 +861,9 @@ static int ipa_probe(struct platform_device *pdev)
 	ipa->power = power;
 	ipa->version = data->version;
 	ipa->modem_route_count = data->modem_route_count;
+	ipa->modem_fnr_start = data->modem_fnr_start;
+	ipa->modem_fnr_count = data->modem_fnr_count;
+	ipa->modem_halt_channels = data->modem_halt_channels;
 	init_completion(&ipa->completion);
 
 	ret = ipa_reg_init(ipa, pdev);

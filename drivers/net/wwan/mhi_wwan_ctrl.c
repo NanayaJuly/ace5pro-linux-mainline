@@ -5,6 +5,7 @@
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/termios.h>
 #include <linux/workqueue.h>
@@ -340,6 +341,13 @@ static int mhi_wwan_ctrl_probe(struct mhi_device *mhi_dev,
 	struct mhi_wwan_dev *mhiwwan;
 	struct wwan_port *port;
 
+	/* Other Sahara channels may be owned by an in-kernel loader. */
+	if ((id->driver_data == WWAN_PORT_SAHARA ||
+	     id->driver_data == WWAN_PORT_SAHARA_EFS) &&
+	    (!device_is_compatible(cntrl->cntrl_dev, "pci17cb,306") ||
+	     !device_property_present(cntrl->cntrl_dev, "firmware-name")))
+		return -ENODEV;
+
 	mhiwwan = kzalloc_obj(*mhiwwan);
 	if (!mhiwwan)
 		return -ENOMEM;
@@ -489,6 +497,8 @@ static void mhi_wwan_dtr_remove(struct mhi_device *mhi_dev)
 }
 
 static const struct mhi_device_id mhi_wwan_ctrl_match_table[] = {
+	{ .chan = "SAHARA", .driver_data = WWAN_PORT_SAHARA },
+	{ .chan = "SAHARA_EFS", .driver_data = WWAN_PORT_SAHARA_EFS },
 	{ .chan = "DUN", .driver_data = WWAN_PORT_AT },
 	{ .chan = "DUN2", .driver_data = WWAN_PORT_AT },
 	{ .chan = "MBIM", .driver_data = WWAN_PORT_MBIM },

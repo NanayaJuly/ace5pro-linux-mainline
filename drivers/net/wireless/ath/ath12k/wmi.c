@@ -2704,6 +2704,7 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 		arg->scan_priority = WMI_SCAN_PRIORITY_MEDIUM;
 	else
 		arg->scan_priority = WMI_SCAN_PRIORITY_LOW;
+	cmd->scan_priority = cpu_to_le32(arg->scan_priority);
 	cmd->notify_scan_events = cpu_to_le32(arg->notify_scan_events);
 
 	ath12k_wmi_copy_scan_event_cntrl_flags(cmd, arg);
@@ -4420,6 +4421,77 @@ int ath12k_wmi_set_hw_mode(struct ath12k_base *ab,
 	return ret;
 }
 
+/* Runs the chip on one MAC: with DBS the firmware splits each scan
+ * between both MACs, and the 5 GHz channels it gives the 2.4 GHz MAC
+ * hear nothing on some boards.
+ */
+int ath12k_wmi_disable_dbs(struct ath12k_base *ab)
+{
+	struct ath12k_wmi_pdev_set_mac_config_cmd *cmd;
+	struct ath12k_wmi_base *wmi_ab = &ab->wmi_ab;
+	struct sk_buff *skb;
+	int ret;
+
+	skb = ath12k_wmi_alloc_skb(wmi_ab, sizeof(*cmd));
+	if (!skb)
+		return -ENOMEM;
+
+	cmd = (struct ath12k_wmi_pdev_set_mac_config_cmd *)skb->data;
+	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SET_MAC_CONFIG_CMD,
+						 sizeof(*cmd));
+	cmd->pdev_id = WMI_PDEV_ID_SOC;
+
+	ret = ath12k_wmi_cmd_send(&wmi_ab->wmi[0], skb, WMI_PDEV_SET_MAC_CONFIG_CMDID);
+	if (ret) {
+		ath12k_warn(ab, "failed to send WMI_PDEV_SET_MAC_CONFIG_CMDID\n");
+		dev_kfree_skb(skb);
+	}
+
+	return ret;
+}
+
+/* Keep the dual MAC configuration the firmware advertised in
+ * WMI_SERVICE_READY_EXT_EVENTID, minus asynchronous SBS. This is what the
+ * vendor driver sends with enable_sbs=0.
+ */
+int ath12k_wmi_disable_async_sbs(struct ath12k_base *ab)
+{
+	struct ath12k_wmi_base *wmi_ab = &ab->wmi_ab;
+	struct ath12k_wmi_pdev_set_mac_config_cmd *cmd;
+	u32 scan_config, fw_mode_config;
+	struct sk_buff *skb;
+	int ret;
+
+	scan_config = wmi_ab->default_conc_scan_config_bits;
+	fw_mode_config = wmi_ab->default_fw_config_bits &
+			 ~WMI_DBS_FW_MODE_CFG_ASYNC_SBS;
+
+	skb = ath12k_wmi_alloc_skb(wmi_ab, sizeof(*cmd));
+	if (!skb)
+		return -ENOMEM;
+
+	cmd = (struct ath12k_wmi_pdev_set_mac_config_cmd *)skb->data;
+	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_PDEV_SET_MAC_CONFIG_CMD,
+						 sizeof(*cmd));
+	cmd->pdev_id = cpu_to_le32(WMI_PDEV_ID_SOC);
+	cmd->concurrent_scan_config_bits = cpu_to_le32(scan_config);
+	cmd->fw_mode_config_bits = cpu_to_le32(fw_mode_config);
+
+	ath12k_dbg(ab, ATH12K_DBG_WMI,
+		   "WMI pdev set mac config scan 0x%x fw mode 0x%x (default 0x%x)\n",
+		   scan_config, fw_mode_config, wmi_ab->default_fw_config_bits);
+
+	ret = ath12k_wmi_cmd_send(&wmi_ab->wmi[0], skb,
+				  WMI_PDEV_SET_MAC_CONFIG_CMDID);
+	if (ret) {
+		ath12k_warn(ab, "failed to send WMI_PDEV_SET_MAC_CONFIG_CMDID: %d\n",
+			    ret);
+		dev_kfree_skb(skb);
+	}
+
+	return ret;
+}
+
 int ath12k_wmi_cmd_init(struct ath12k_base *ab)
 {
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
@@ -5063,6 +5135,11 @@ static int ath12k_wmi_svc_rdy_ext_parse(struct ath12k_base *ab,
 			ath12k_warn(ab, "unable to extract ext params\n");
 			return ret;
 		}
+
+		ab->wmi_ab.default_conc_scan_config_bits =
+			svc_rdy_ext->arg.default_conc_scan_config_bits;
+		ab->wmi_ab.default_fw_config_bits =
+			svc_rdy_ext->arg.default_fw_config_bits;
 		break;
 
 	case WMI_TAG_SOC_MAC_PHY_HW_MODE_CAPS:
@@ -10885,7 +10962,14 @@ int ath12k_wmi_wow_enable(struct ath12k *ar)
 
 	cmd->enable = cpu_to_le32(1);
 	cmd->pause_iface_config = cpu_to_le32(WOW_IFACE_PAUSE_ENABLED);
-	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow enable\n");
+	/* With the link kept, the firmware wakes the host through WAKE#. */
+	if (ar->ab->suspend_keeps_link)
+		cmd->flags = cpu_to_le32(WMI_WOW_FLAG_ENABLE_DRV_PCIE_L1SS_SLEEP |
+					 WMI_WOW_FLAG_SYSTEM_SUSPEND_WOW);
+	if (ath12k_wow_flags >= 0) /* DRV-DEBUG */
+		cmd->flags = cpu_to_le32(ath12k_wow_flags);
+	ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "wmi tlv wow enable flags %#x\n",
+		   le32_to_cpu(cmd->flags));
 
 	ret = ath12k_wmi_cmd_send(ar->wmi, skb, WMI_WOW_ENABLE_CMDID);
 	if (ret) {

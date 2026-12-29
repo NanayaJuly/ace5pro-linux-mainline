@@ -5117,12 +5117,41 @@ static int hci_le_read_def_data_len_sync(struct hci_dev *hdev)
 /* Read LE Number of Supported Advertising Sets */
 static int hci_le_read_num_support_adv_sets_sync(struct hci_dev *hdev)
 {
+	int err;
+
 	if (!ext_adv_capable(hdev))
 		return 0;
 
-	return __hci_cmd_sync_status(hdev,
-				     HCI_OP_LE_READ_NUM_SUPPORTED_ADV_SETS,
-				     0, NULL, HCI_CMD_TIMEOUT);
+	err = __hci_cmd_sync_status(hdev,
+				    HCI_OP_LE_READ_NUM_SUPPORTED_ADV_SETS,
+				    0, NULL, HCI_CMD_TIMEOUT);
+	/* Some controllers (a WCN3991 with Samsung's firmware) set the extended
+	 * advertising feature bit but answer Command Disallowed, and refuse the
+	 * extended scan and create-connection commands too: use the legacy
+	 * commands instead of failing the whole init.
+	 */
+	if (err == -EBUSY) {
+		bt_dev_warn(hdev, "extended LE commands refused, using legacy");
+		hdev->le_features[1] &= ~HCI_LE_EXT_ADV;
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
+		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
+		hdev->le_legacy_fallback = true;
+		return 0;
+	}
+
+	/* The features are read again on every init, so a controller that
+	 * refused only before its firmware was loaded (a QCA ROM set up
+	 * before the root file system is there) takes extended advertising
+	 * again. Scanning and connecting must then be extended too: the
+	 * controller refuses legacy commands once it has had an extended one.
+	 */
+	if (!err && hdev->le_legacy_fallback) {
+		hci_clear_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
+		hci_clear_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
+		hdev->le_legacy_fallback = false;
+	}
+
+	return err;
 }
 
 /* Write LE Host Supported */
@@ -5468,7 +5497,7 @@ static int hci_get_mws_transport_config_sync(struct hci_dev *hdev)
 /* Check for Synchronization Train support */
 static int hci_read_sync_train_params_sync(struct hci_dev *hdev)
 {
-	if (!lmp_sync_train_capable(hdev))
+	if (!lmp_sync_train_capable(hdev) || !(hdev->commands[31] & 0x80))
 		return 0;
 
 	return __hci_cmd_sync_status(hdev, HCI_OP_READ_SYNC_TRAIN_PARAMS,

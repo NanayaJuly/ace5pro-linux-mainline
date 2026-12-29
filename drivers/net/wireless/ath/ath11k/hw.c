@@ -100,6 +100,19 @@ static void ath11k_init_wmi_config_qca6390(struct ath11k_base *ab,
 	config->num_wow_filters = 0x16;
 	config->num_keep_alive_pattern = 0;
 	config->flag1 |= WMI_RSRC_CFG_FLAG1_BSS_CHANNEL_INFO_64;
+
+	if (ab->hw_rev == ATH11K_HW_WCN6855_HW11) {
+		config->num_offload_peers = 0;
+		config->num_offload_reorder_buffs = 0;
+		config->roam_offload_max_vdev = 0;
+		config->roam_offload_max_ap_profiles = 0;
+		config->gtk_offload_max_vdev = 0;
+		config->beacon_tx_offload_max_vdev = 0;
+		config->num_tdls_vdevs = 0;
+		config->num_tdls_conn_table_entries = 0;
+		config->tx_dbg_log_size = 0;
+		config->num_msdu_desc = 0x200;
+	}
 }
 
 static void ath11k_hw_ipq8074_reo_setup(struct ath11k_base *ab)
@@ -429,6 +442,43 @@ static u8 ath11k_hw_qcn9074_rx_desc_get_l3_pad_bytes(struct hal_rx_desc *desc)
 static u8 *ath11k_hw_qcn9074_rx_desc_get_hdr_status(struct hal_rx_desc *desc)
 {
 	return desc->u.qcn9074.hdr_status;
+}
+
+/* Rebuild the security header of a frame from its MPDU start */
+static void ath11k_hw_qcn9074_rx_desc_get_crypto_header(struct hal_rx_desc *desc,
+							 u8 *crypto_hdr,
+							 enum hal_encrypt_type enctype)
+{
+	struct rx_mpdu_start_qcn9074 *mpdu_start = &desc->u.qcn9074.mpdu_start;
+	u32 pn0 = __le32_to_cpu(mpdu_start->pn[0]);
+	u32 pn1 = __le32_to_cpu(mpdu_start->pn[1]);
+	u8 key_id = FIELD_GET(RX_MPDU_START_INFO12_KEY_ID,
+			      __le32_to_cpu(mpdu_start->info12));
+
+	switch (enctype) {
+	case HAL_ENCRYPT_TYPE_TKIP_NO_MIC:
+	case HAL_ENCRYPT_TYPE_TKIP_MIC:
+		crypto_hdr[0] = pn0 >> 8;
+		crypto_hdr[1] = 0;
+		crypto_hdr[2] = pn0;
+		break;
+	case HAL_ENCRYPT_TYPE_CCMP_128:
+	case HAL_ENCRYPT_TYPE_CCMP_256:
+	case HAL_ENCRYPT_TYPE_GCMP_128:
+	case HAL_ENCRYPT_TYPE_AES_GCMP_256:
+		crypto_hdr[0] = pn0;
+		crypto_hdr[1] = pn0 >> 8;
+		crypto_hdr[2] = 0;
+		break;
+	default:
+		return;
+	}
+
+	crypto_hdr[3] = 0x20 | (key_id << 6);	/* Ext IV */
+	crypto_hdr[4] = pn0 >> 16;
+	crypto_hdr[5] = pn0 >> 24;
+	crypto_hdr[6] = pn1;
+	crypto_hdr[7] = pn1 >> 8;
 }
 
 static bool ath11k_hw_qcn9074_rx_desc_encrypt_valid(struct hal_rx_desc *desc)
@@ -1110,6 +1160,8 @@ const struct ath11k_hw_ops wcn6750_ops = {
 	.rx_desc_get_last_msdu = ath11k_hw_qcn9074_rx_desc_get_last_msdu,
 	.rx_desc_get_l3_pad_bytes = ath11k_hw_qcn9074_rx_desc_get_l3_pad_bytes,
 	.rx_desc_get_hdr_status = ath11k_hw_qcn9074_rx_desc_get_hdr_status,
+	/* Its firmware saves the MAC header alone in hdr_status */
+	.rx_desc_get_crypto_header = ath11k_hw_qcn9074_rx_desc_get_crypto_header,
 	.rx_desc_encrypt_valid = ath11k_hw_qcn9074_rx_desc_encrypt_valid,
 	.rx_desc_get_encrypt_type = ath11k_hw_qcn9074_rx_desc_get_encrypt_type,
 	.rx_desc_get_decap_type = ath11k_hw_qcn9074_rx_desc_get_decap_type,
