@@ -338,29 +338,21 @@ static const u8 nxp_nci_profile_extn[] = {
 	0x01, 0xa0, 0x44, 0x01, 0x00,
 };
 
-static int nxp_nci_prop_rsp(struct nci_dev *ndev, struct sk_buff *skb)
-{
-	u8 status = skb->len ? skb->data[0] : NCI_STATUS_FAILED;
-
-	pr_debug("prop rsp status 0x%x len %u\n", status, skb->len);
-	nci_req_complete(ndev, status);
-
-	return 0;
-}
-
 static int nxp_nci_post_setup(struct nci_dev *ndev)
 {
 	int r;
 
-	r = nci_prop_cmd(ndev, 0x02, sizeof(nxp_nci_core_conf),
-			 nxp_nci_core_conf);
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_core_conf), nxp_nci_core_conf);
 	if (r)
 		goto error;
-	r = nci_prop_cmd(ndev, 0x02, sizeof(nxp_nci_core_conf_extn),
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_core_conf_extn),
 			 nxp_nci_core_conf_extn);
 	if (r)
 		goto error;
-	r = nci_prop_cmd(ndev, 0x02, sizeof(nxp_nci_profile_extn),
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_profile_extn),
 			 nxp_nci_profile_extn);
 	if (r)
 		goto error;
@@ -371,13 +363,6 @@ error:
 	nfc_err(&ndev->nfc_dev->dev, "NXP config failed: %d\n", r);
 	return r;
 }
-
-static const struct nci_driver_ops nxp_nci_prop_ops[] = {
-	{
-		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY, 0x02),
-		.rsp = nxp_nci_prop_rsp,
-	},
-};
 
 static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
@@ -404,8 +389,6 @@ static const struct nci_ops nxp_nci_ops = {
 	.enable_se = nxp_nci_enable_se,
 	.disable_se = nxp_nci_disable_se,
 	.se_io = nxp_nci_se_io,
-	.prop_ops = nxp_nci_prop_ops,
-	.n_prop_ops = ARRAY_SIZE(nxp_nci_prop_ops),
 	.core_ops = nxp_nci_core_ops,
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
 };
