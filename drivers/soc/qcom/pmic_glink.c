@@ -21,6 +21,8 @@ enum {
 	PMIC_GLINK_CLIENT_BATT = 0,
 	PMIC_GLINK_CLIENT_ALTMODE,
 	PMIC_GLINK_CLIENT_UCSI,
+	PMIC_GLINK_CLIENT_PEN_BOOST,
+	PMIC_GLINK_CLIENT_RTC,
 };
 
 struct pmic_glink_data {
@@ -40,6 +42,8 @@ struct pmic_glink {
 	struct auxiliary_device altmode_aux;
 	struct auxiliary_device ps_aux;
 	struct auxiliary_device ucsi_aux;
+	struct auxiliary_device pen_boost_aux;
+	struct auxiliary_device rtc_aux;
 
 	/* serializing client_state and pdr_state updates */
 	struct mutex state_lock;
@@ -341,6 +345,16 @@ static int pmic_glink_probe(struct platform_device *pdev)
 		if (ret)
 			goto out_release_altmode_aux;
 	}
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_PEN_BOOST)) {
+		ret = pmic_glink_add_aux_device(pg, &pg->pen_boost_aux, "pen-boost");
+		if (ret)
+			goto out_release_ps_aux;
+	}
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_RTC)) {
+		ret = pmic_glink_add_aux_device(pg, &pg->rtc_aux, "rtc-glink");
+		if (ret)
+			goto out_release_pen_boost_aux;
+	}
 
 	if (pg->data->charger_pdr_service_name && pg->data->charger_pdr_service_path) {
 		service = pdr_add_lookup(pg->pdr, pg->data->charger_pdr_service_name,
@@ -356,9 +370,30 @@ static int pmic_glink_probe(struct platform_device *pdev)
 	__pmic_glink = pg;
 	mutex_unlock(&__pmic_glink_lock);
 
+	/*
+	 * rpmsg_dev_probe() destroys the endpoint when probe returns any error,
+	 * and the PMIC_RTR_ADSP_APPS endpoint may appear before this platform
+	 * device gets past its pd-mapper deferral. Register the rpmsg driver
+	 * only now: an endpoint that already exists is bound here, and one that
+	 * appears later finds the platform side ready.
+	 */
+	ret = register_rpmsg_driver(&pmic_glink_rpmsg_driver);
+	if (ret) {
+		mutex_lock(&__pmic_glink_lock);
+		__pmic_glink = NULL;
+		mutex_unlock(&__pmic_glink_lock);
+		goto out_release_aux_devices;
+	}
+
 	return 0;
 
 out_release_aux_devices:
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_RTC))
+		pmic_glink_del_aux_device(pg, &pg->rtc_aux);
+out_release_pen_boost_aux:
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_PEN_BOOST))
+		pmic_glink_del_aux_device(pg, &pg->pen_boost_aux);
+out_release_ps_aux:
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))
 		pmic_glink_del_aux_device(pg, &pg->ps_aux);
 out_release_altmode_aux:
@@ -377,8 +412,15 @@ static void pmic_glink_remove(struct platform_device *pdev)
 {
 	struct pmic_glink *pg = dev_get_drvdata(&pdev->dev);
 
+	/* Drop the endpoint before clients and the GLINK service go away. */
+	unregister_rpmsg_driver(&pmic_glink_rpmsg_driver);
+
 	pdr_handle_release(pg->pdr);
 
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_RTC))
+		pmic_glink_del_aux_device(pg, &pg->rtc_aux);
+	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_PEN_BOOST))
+		pmic_glink_del_aux_device(pg, &pg->pen_boost_aux);
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_BATT))
 		pmic_glink_del_aux_device(pg, &pg->ps_aux);
 	if (pg->data->client_mask & BIT(PMIC_GLINK_CLIENT_ALTMODE))
@@ -398,15 +440,59 @@ static const struct pmic_glink_data pmic_glink_adsp_data = {
 	.charger_pdr_service_path = "msm/adsp/charger_pd",
 };
 
+/*
+ * OnePlus' SM8750 charger firmware also drives the boost converter that feeds
+ * the stylus charger coil.
+ */
+static const struct pmic_glink_data pmic_glink_oneplus_sm8750_data = {
+	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
+		       BIT(PMIC_GLINK_CLIENT_ALTMODE) |
+		       BIT(PMIC_GLINK_CLIENT_UCSI) |
+		       BIT(PMIC_GLINK_CLIENT_PEN_BOOST),
+	.charger_pdr_service_name = "tms/servreg",
+	.charger_pdr_service_path = "msm/adsp/charger_pd",
+};
+
+/*
+ * OnePlus' Kaanapali charger firmware drives the same stylus boost converter
+ * as SM8750. The vendor compatible selects it; without the entry the device
+ * falls back to the SoCCP data below and the coil never gets a regulator.
+ */
+static const struct pmic_glink_data pmic_glink_oneplus_kaanapali_data = {
+	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
+		       BIT(PMIC_GLINK_CLIENT_ALTMODE) |
+		       BIT(PMIC_GLINK_CLIENT_UCSI) |
+		       BIT(PMIC_GLINK_CLIENT_PEN_BOOST),
+};
+
+static const struct pmic_glink_data pmic_glink_glymur_data = {
+	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
+		       BIT(PMIC_GLINK_CLIENT_ALTMODE) |
+		       BIT(PMIC_GLINK_CLIENT_UCSI) |
+		       BIT(PMIC_GLINK_CLIENT_RTC),
+};
+
 static const struct pmic_glink_data pmic_glink_soccp_data = {
 	.client_mask = BIT(PMIC_GLINK_CLIENT_BATT) |
 		       BIT(PMIC_GLINK_CLIENT_ALTMODE) |
 		       BIT(PMIC_GLINK_CLIENT_UCSI),
 };
 
+/*
+ * Xiaomi's charger firmware rejects every battmgr request: its own driver
+ * reads the battery from the fuel gauge.
+ */
+static const struct pmic_glink_data pmic_glink_xiaomi_soccp_data = {
+	.client_mask = BIT(PMIC_GLINK_CLIENT_ALTMODE) |
+		       BIT(PMIC_GLINK_CLIENT_UCSI),
+};
+
 static const struct of_device_id pmic_glink_of_match[] = {
-	{ .compatible = "qcom,glymur-pmic-glink", .data = &pmic_glink_soccp_data },
+	{ .compatible = "qcom,glymur-pmic-glink", .data = &pmic_glink_glymur_data },
 	{ .compatible = "qcom,kaanapali-pmic-glink", .data = &pmic_glink_soccp_data },
+	{ .compatible = "oneplus,sm8750-pmic-glink", .data = &pmic_glink_oneplus_sm8750_data },
+	{ .compatible = "oneplus,kaanapali-pmic-glink", .data = &pmic_glink_oneplus_kaanapali_data },
+	{ .compatible = "xiaomi,kaanapali-pmic-glink", .data = &pmic_glink_xiaomi_soccp_data },
 	{ .compatible = "qcom,pmic-glink", .data = &pmic_glink_adsp_data },
 	{}
 };
@@ -423,25 +509,13 @@ static struct platform_driver pmic_glink_driver = {
 
 static int pmic_glink_init(void)
 {
-	int ret;
-
-	ret = platform_driver_register(&pmic_glink_driver);
-	if (ret < 0)
-		return ret;
-
-	ret = register_rpmsg_driver(&pmic_glink_rpmsg_driver);
-	if (ret < 0) {
-		platform_driver_unregister(&pmic_glink_driver);
-		return ret;
-	}
-
-	return 0;
+	/* The rpmsg driver is registered from a successful platform probe. */
+	return platform_driver_register(&pmic_glink_driver);
 }
 module_init(pmic_glink_init);
 
 static void pmic_glink_exit(void)
 {
-	unregister_rpmsg_driver(&pmic_glink_rpmsg_driver);
 	platform_driver_unregister(&pmic_glink_driver);
 }
 module_exit(pmic_glink_exit);

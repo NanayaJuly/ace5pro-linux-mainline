@@ -16,6 +16,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include "gdsc.h"
 
 #define PWR_ON_MASK		BIT(31)
@@ -159,6 +160,21 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 		ret = icc_set_bw(sc->icc_path, 1, 1);
 		if (ret)
 			goto err_disable_supply;
+	}
+
+	/*
+	 * A GDSC that software never takes out of HW control is powered by
+	 * its hardware trigger; writing SW_COLLAPSE and polling the status
+	 * would race the hardware.
+	 */
+	if (status == GDSC_ON && (sc->flags & HW_CTRL_SKIP_DIS)) {
+		u32 val;
+
+		ret = regmap_read(sc->regmap, sc->gdscr, &val);
+		if (ret)
+			goto err_disable_supply;
+		if (val & HW_CONTROL_MASK)
+			return 0;
 	}
 
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
@@ -348,6 +364,32 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_assert_reset(sc);
 
+	/*
+	 * Leave a GDSC flagged HW_CTRL_SKIP_DIS in HW control: the hardware
+	 * collapses it once its masters are idle, software forcing it off
+	 * can cut power with a bus transaction still in flight.
+	 */
+	if ((sc->flags & HW_CTRL) && (sc->flags & HW_CTRL_SKIP_DIS)) {
+		/*
+		 * While the hardware still holds the GDSC on, it needs its
+		 * parent domain: report it busy, so that genpd keeps this
+		 * domain and the parent rail on. Not in system sleep: its
+		 * consumers are suspended then, and the hardware does not
+		 * collapse it before the noirq phase. As on the vendor
+		 * kernel, leave it to the hardware and let the parent rail
+		 * go, or the sleep set keeps the rail (and CX) up.
+		 */
+		if (gdsc_check_status(sc, GDSC_ON) && !pm_suspend_in_progress())
+			return -EBUSY;
+
+		ret = icc_set_bw(sc->icc_path, 0, 0);
+		if (ret)
+			return ret;
+		if (sc->rsupply)
+			return regulator_disable(sc->rsupply);
+		return 0;
+	}
+
 	/* Turn off HW trigger mode if supported */
 	if (sc->flags & HW_CTRL) {
 		ret = gdsc_hwctrl(sc, false);
@@ -513,6 +555,8 @@ static int gdsc_init(struct gdsc *sc)
 
 	if (sc->flags & ALWAYS_ON)
 		sc->pd.flags |= GENPD_FLAG_ALWAYS_ON;
+	if (sc->flags & ACTIVE_WAKEUP)
+		sc->pd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	if (!sc->pd.power_off)
 		sc->pd.power_off = gdsc_disable;
 	if (!sc->pd.power_on)
@@ -575,20 +619,36 @@ static void gdsc_remove_subdomain_list(struct dev_pm_domain_list *pd_list,
 	}
 }
 
+/*
+ * The controller's own domain is the parent of its GDSCs, so that their votes
+ * reach it. Not of one that stays on in system sleep for a wakeup source: it
+ * would keep the parent, CX, from collapsing.
+ */
+static struct generic_pm_domain *gdsc_controller_domain(struct device *dev,
+							struct gdsc *sc)
+{
+	if (IS_ERR_OR_NULL(dev->pm_domain) || sc->flags & ACTIVE_WAKEUP)
+		return NULL;
+
+	return pd_to_genpd(dev->pm_domain);
+}
+
 static void gdsc_pm_subdomain_remove(struct gdsc_desc *desc, size_t num)
 {
 	struct device *dev = desc->dev;
 	struct gdsc **scs = desc->scs;
+	struct generic_pm_domain *controller;
 	int i;
 
 	/* Remove subdomains */
 	for (i = num - 1; i >= 0; i--) {
 		if (!scs[i])
 			continue;
+		controller = gdsc_controller_domain(dev, scs[i]);
 		if (scs[i]->parent)
 			pm_genpd_remove_subdomain(scs[i]->parent, &scs[i]->pd);
-		else if (!IS_ERR_OR_NULL(dev->pm_domain))
-			pm_genpd_remove_subdomain(pd_to_genpd(dev->pm_domain), &scs[i]->pd);
+		else if (controller)
+			pm_genpd_remove_subdomain(controller, &scs[i]->pd);
 		else if (desc->pd_list)
 			gdsc_remove_subdomain_list(desc->pd_list, &scs[i]->pd);
 	}
@@ -597,6 +657,7 @@ static void gdsc_pm_subdomain_remove(struct gdsc_desc *desc, size_t num)
 int gdsc_register(struct gdsc_desc *desc,
 		  struct reset_controller_dev *rcdev, struct regmap *regmap)
 {
+	struct generic_pm_domain *controller;
 	int i, ret;
 	struct genpd_onecell_data *data;
 	struct device *dev = desc->dev;
@@ -655,10 +716,11 @@ int gdsc_register(struct gdsc_desc *desc,
 	for (i = 0; i < num; i++) {
 		if (!scs[i])
 			continue;
+		controller = gdsc_controller_domain(dev, scs[i]);
 		if (scs[i]->parent)
 			ret = pm_genpd_add_subdomain(scs[i]->parent, &scs[i]->pd);
-		else if (!IS_ERR_OR_NULL(dev->pm_domain))
-			ret = pm_genpd_add_subdomain(pd_to_genpd(dev->pm_domain), &scs[i]->pd);
+		else if (controller)
+			ret = pm_genpd_add_subdomain(controller, &scs[i]->pd);
 		else if (desc->pd_list)
 			ret = gdsc_add_subdomain_list(desc->pd_list, &scs[i]->pd);
 
