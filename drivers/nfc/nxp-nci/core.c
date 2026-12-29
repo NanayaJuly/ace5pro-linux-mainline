@@ -31,6 +31,9 @@
 #define NXP_NCI_RF_PLL_UNLOCKED_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x21)
 #define NXP_NCI_RF_TXLDO_ERROR_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x23)
 
+#define NXP_NCI_NFCEE_ESE_ID	0x01
+#define NXP_NCI_NFCEE_UICC_ID	0x02
+
 static int nxp_nci_open(struct nci_dev *ndev)
 {
 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
@@ -112,6 +115,163 @@ static int nxp_nci_rf_txldo_error_ntf(struct nci_dev *ndev,
 	return 0;
 }
 
+static void nxp_nci_se_io_cb(void *context, struct sk_buff *skb, int err)
+{
+	struct nxp_nci_info *info = context;
+	se_io_cb_t cb = info->se_cb;
+	void *cb_context = info->se_cb_context;
+
+	info->se_cb = NULL;
+	info->se_cb_context = NULL;
+
+	if (cb)
+		cb(cb_context, skb ? skb->data : NULL, skb ? skb->len : 0, err);
+
+	kfree_skb(skb);
+}
+
+static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
+{
+	struct core_conn_create_dest_spec_params *dest_params;
+	struct dest_spec_params spec_params;
+	int conn_id, r;
+
+	spec_params.id = se_idx;
+	spec_params.protocol = NCI_NFCEE_INTERFACE_APDU;
+
+	conn_id = nci_get_conn_info_by_dest_type_params(ndev,
+							NCI_DESTINATION_NFCEE,
+							&spec_params);
+	if (conn_id >= 0)
+		return conn_id;
+
+	dest_params = kzalloc(sizeof(*dest_params) + sizeof(spec_params),
+			      GFP_KERNEL);
+	if (!dest_params)
+		return -ENOMEM;
+
+	dest_params->type = NCI_DESTINATION_SPECIFIC_PARAM_NFCEE_TYPE;
+	dest_params->length = sizeof(spec_params);
+	memcpy(dest_params->value, &spec_params, sizeof(spec_params));
+
+	r = nci_core_conn_create(ndev, NCI_DESTINATION_NFCEE, 1,
+				 sizeof(*dest_params) + sizeof(spec_params),
+				 dest_params);
+	kfree(dest_params);
+	if (r != NCI_STATUS_OK)
+		return r < 0 ? r : -EPROTO;
+
+	conn_id = nci_get_conn_info_by_dest_type_params(ndev,
+							NCI_DESTINATION_NFCEE,
+							&spec_params);
+	return conn_id < 0 ? -EPROTO : conn_id;
+}
+
+static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
+{
+	int r;
+
+	r = nci_nfcee_mode_set(ndev, se_idx, NCI_NFCEE_ENABLE);
+	if (r)
+		return r;
+
+	return nxp_nci_se_conn(ndev, se_idx);
+}
+
+static int nxp_nci_disable_se(struct nci_dev *ndev, u32 se_idx)
+{
+	return nci_nfcee_mode_set(ndev, se_idx, NCI_NFCEE_DISABLE);
+}
+
+static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
+			 size_t apdu_length, se_io_cb_t cb, void *cb_context)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	struct nci_conn_info *conn_info;
+	struct sk_buff *skb;
+	int conn_id, r;
+
+	conn_id = nxp_nci_se_conn(ndev, se_idx);
+	if (conn_id < 0)
+		return conn_id;
+
+	conn_info = nci_get_conn_info_by_conn_id(ndev, conn_id);
+	if (!conn_info)
+		return -EPROTO;
+
+	if (test_and_set_bit(NCI_DATA_EXCHANGE, &ndev->flags))
+		return -EBUSY;
+
+	skb = nci_skb_alloc(ndev, NCI_DATA_HDR_SIZE + apdu_length, GFP_KERNEL);
+	if (!skb) {
+		clear_bit(NCI_DATA_EXCHANGE, &ndev->flags);
+		return -ENOMEM;
+	}
+
+	skb_reserve(skb, NCI_DATA_HDR_SIZE);
+	skb_put_data(skb, apdu, apdu_length);
+
+	info->se_cb = cb;
+	info->se_cb_context = cb_context;
+	conn_info->data_exchange_cb = nxp_nci_se_io_cb;
+	conn_info->data_exchange_cb_context = info;
+
+	r = nci_send_data(ndev, conn_id, skb);
+	if (r) {
+		info->se_cb = NULL;
+		info->se_cb_context = NULL;
+		clear_bit(NCI_DATA_EXCHANGE, &ndev->flags);
+	}
+
+	return r;
+}
+
+static int nxp_nci_discover_se(struct nci_dev *ndev)
+{
+	/*
+	 * NFCEE_DISCOVER_NTF is handled in nxp_nci_nfcee_discover_ntf(),
+	 * which adds the elements as the notifications arrive. The core
+	 * may return from nci_nfcee_discover() on the first notification,
+	 * so this callback has nothing left to wait for.
+	 */
+	return 0;
+}
+
+static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
+				      struct sk_buff *skb)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	u8 nfcee_id, status, num_protocols, i;
+	bool apdu = false;
+
+	if (skb->len < 3)
+		return 0;
+
+	nfcee_id = skb->data[0];
+	status = skb->data[1];
+	num_protocols = skb->data[2];
+
+	if (skb->len < 3 + num_protocols)
+		return 0;
+
+	for (i = 0; i < num_protocols; i++) {
+		if (skb->data[3 + i] == NCI_NFCEE_INTERFACE_APDU)
+			apdu = true;
+	}
+
+	if (status != NCI_STATUS_OK || !apdu)
+		return 0;
+
+	if (nfcee_id == NXP_NCI_NFCEE_ESE_ID) {
+		nfc_add_se(ndev->nfc_dev, nfcee_id, NFC_SE_EMBEDDED);
+		info->se_present = 1;
+	} else if (nfcee_id == NXP_NCI_NFCEE_UICC_ID) {
+		nfc_add_se(ndev->nfc_dev, nfcee_id, NFC_SE_UICC);
+	}
+
+	return 0;
+}
+
 static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
 		.opcode = NXP_NCI_RF_PLL_UNLOCKED_NTF,
@@ -121,6 +281,10 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
 		.opcode = NXP_NCI_RF_TXLDO_ERROR_NTF,
 		.ntf = nxp_nci_rf_txldo_error_ntf,
 	},
+	{
+		.opcode = NCI_OP_NFCEE_DISCOVER_NTF,
+		.ntf = nxp_nci_nfcee_discover_ntf,
+	},
 };
 
 static const struct nci_ops nxp_nci_ops = {
@@ -128,6 +292,10 @@ static const struct nci_ops nxp_nci_ops = {
 	.close = nxp_nci_close,
 	.send = nxp_nci_send,
 	.fw_download = nxp_nci_fw_download,
+	.discover_se = nxp_nci_discover_se,
+	.enable_se = nxp_nci_enable_se,
+	.disable_se = nxp_nci_disable_se,
+	.se_io = nxp_nci_se_io,
 	.core_ops = nxp_nci_core_ops,
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
 };

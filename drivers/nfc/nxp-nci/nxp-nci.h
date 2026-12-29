@@ -62,6 +62,11 @@ struct nxp_nci_info {
 	struct mutex info_lock;
 
 	struct nxp_nci_fw_info fw_info;
+
+	/* NXP NFCEE IDs: eSE is 0x01, UICC is 0x02 (SN220 platform). */
+	u8 se_present;
+	se_io_cb_t se_cb;
+	void *se_cb_context;
 };
 
 int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name);
