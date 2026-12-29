@@ -1,0 +1,192 @@
+# Build the OnePlus Ace 5 Pro (hummer) kernel of linux-perpetua and
+# publish the release folder that phonewave's devices/hummer/boot/build-boot.sh
+# consumes: artifacts/{Image,hummer.dtb,kernel.config,System.map},
+# modules-root/lib/modules/<release>/, manifest.json, and tail.erofs (the
+# erofs tail image/boot-tail packs from the release and Dry-Earth/phonewave's
+# hummer branch devices/hummer/boot/tail: public device files only). Private
+# per-camera calibrations and stock vendor firmware/TA files are deliberately
+# NOT fetched here, so nothing private reaches public repositories or public
+# CI artifacts; the private hummer-ace5pro-tuning workflow
+# (hummer-private-kernel.yml) builds the kernel and packs those into its own
+# private release artifact.
+#
+# No boot image is made here: devices/boot/android-gki needs the phone's own
+# stock boot.img as the header/AVB template, which does not belong in a
+# public repository. Run build-boot.sh on a machine that has it.
+#
+# The build is cached with ccache. The first run fills the cache (~30 min);
+# later runs that only touch a device tree or a driver rebuild in minutes.
+#
+# workflow_dispatch with check-dts only builds the device trees (a fast
+# syntax/reference check for the hummer DTS).
+
+name: hummer
+
+on:
+  push:
+    branches: [hummer]
+  workflow_dispatch:
+    inputs:
+      check-dts:
+        description: "Only build the device trees (fast DTS check)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      CCACHE_DIR: /home/runner/.cache/ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 3G
+      CCACHE_NOHASHDIR: "1"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /usr/local/lib/android \
+            /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            clang lld llvm lld-18 llvm-18 \
+            device-tree-compiler cpio kmod rsync xz-utils zstd lz4 \
+            erofs-utils dwarves python3 python3-pip ccache
+          python3 -m pip install --break-system-packages dtschema
+          clang --version
+          pahole --version
+          ccache --version
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: hummer-ccache-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: |
+            hummer-ccache-
+
+      - name: Configure
+        run: |
+          ARCH=arm64 LLVM=1 devices/config hummer build-hummer
+          grep -E 'CONFIG_BUILTIN_DTB_NAME|CONFIG_DRM_PANEL_ONEPLUS_HUMMER_AA590' \
+            build-hummer/.config
+          grep -E '^CONFIG_SPI_QCOM_GENI=' build-hummer/.config
+
+      - name: Build device trees only
+        if: ${{ inputs.check-dts }}
+        run: |
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 O=build-hummer \
+            LOCALVERSION=-devices1-hummer dtbs
+
+      - name: Upload the device trees
+        if: ${{ inputs.check-dts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hummer-dtbs-${{ github.sha }}
+          path: |
+            build-hummer/arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer.dtb
+            build-hummer/arch/arm64/boot/dts/qcom/sm8750-oneplus-hummer-ref.dtb
+          if-no-files-found: error
+
+      - name: Build kernel, modules and device trees
+        if: ${{ !inputs.check-dts }}
+        run: |
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 O=build-hummer \
+            LOCALVERSION=-devices1-hummer CC="ccache clang" \
+            Image modules dtbs
+
+      - name: Save ccache
+        if: ${{ always() && !inputs.check-dts }}
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/.cache/ccache
+          key: hummer-ccache-${{ github.sha }}-${{ github.run_id }}
+
+      - name: Check the device registration
+        if: ${{ !inputs.check-dts }}
+        continue-on-error: true
+        run: |
+          ARCH=arm64 LLVM=1 devices/check hummer build-hummer
+
+      - name: Checkout the phonewave device package
+        if: ${{ !inputs.check-dts }}
+        uses: actions/checkout@v4
+        with:
+          repository: Dry-Earth/phonewave
+          ref: hummer
+          path: phonewave
+          fetch-depth: 1
+
+      - name: Assemble the phonewave kernel release
+        if: ${{ !inputs.check-dts }}
+        run: |
+          set -eu
+          D=hummer
+          N=1
+          O=build-hummer
+          R=release/devices-$N-$D
+
+          mkdir -p "$R/artifacts"
+          make ARCH=arm64 LLVM=1 O=$O LOCALVERSION=-devices$N-$D \
+            INSTALL_MOD_PATH="$PWD/$R/modules-root" INSTALL_MOD_STRIP=1 \
+            modules_install
+          cp $O/arch/arm64/boot/Image "$R/artifacts/Image"
+          DTB=$(sed -n 's/^CONFIG_BUILTIN_DTB_NAME="\(.*\)"/\1/p' $O/.config)
+          cp "$O/arch/arm64/boot/dts/$DTB.dtb" "$R/artifacts/$D.dtb"
+          cp $O/.config "$R/artifacts/kernel.config"
+          cp $O/System.map "$R/artifacts/System.map"
+          printf '{"release": "%s"}\n' "$(cat $O/include/config/kernel.release)" \
+            > "$R/manifest.json"
+
+          # upload-artifact follows the build/source symlinks that
+          # modules_install makes into the object tree, which would put a
+          # copy of the whole build into the artifact. phonewave does not
+          # need them.
+          rm -f "$R"/modules-root/lib/modules/*/build \
+            "$R"/modules-root/lib/modules/*/source
+
+          find "$R" -maxdepth 2 -type f | sort | head -20
+          du -sh "$R"
+
+      - name: Pack the boot tail
+        if: ${{ !inputs.check-dts }}
+        run: |
+          set -eu
+          # This public workflow carries only public sources and the public
+          # device tail. Private calibration TOMLs and stock firmware are
+          # packed by hummer-ace5pro-tuning's private kernel workflow.
+          phonewave/image/boot-tail release/devices-1-hummer \
+            phonewave/devices/hummer/boot/tail release/tail.erofs
+          ls -l release/tail.erofs
+
+      - name: Upload the kernel release
+        if: ${{ !inputs.check-dts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-perpetua-hummer-${{ github.sha }}
+          path: release/
+          if-no-files-found: error
+
+      - name: Upload the build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.sha }}
+          path: |
+            build-hummer/.config
+            build-hummer/include/config/kernel.release
