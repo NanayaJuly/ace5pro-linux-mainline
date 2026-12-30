@@ -196,11 +196,30 @@ exit_work:
 	mutex_unlock(&info->info_lock);
 }
 
+static int nxp_nci_fw_write_raw(struct nxp_nci_info *info, const u8 *data,
+				size_t len)
+{
+	struct sk_buff *skb;
+	int r;
+
+	skb = alloc_skb(len, GFP_KERNEL);
+	if (!skb)
+		return -ENOMEM;
+	skb_put_data(skb, data, len);
+
+	r = info->phy_ops->write(info->phy_id, skb);
+	kfree_skb(skb);
+	return r;
+}
+
 static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 {
+	/* NXP CORE_SET_CONFIG A0 07 = 0: VEN_CFG low before download reset. */
+	static const u8 ven_cfg_low[] = {
+		0x20, 0x02, 0x05, 0x01, 0xa0, 0x07, 0x01, 0x00
+	};
 	/* NCI CORE_RESET_CMD, reset type 0x80: enter firmware download mode. */
 	static const u8 reset[] = { 0x20, 0x00, 0x01, 0x80 };
-	struct sk_buff *skb;
 	int r;
 
 	if (info->mode == NXP_NCI_MODE_COLD) {
@@ -211,13 +230,12 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 		msleep(120);
 	}
 
-	skb = alloc_skb(sizeof(reset), GFP_KERNEL);
-	if (!skb)
-		return -ENOMEM;
-	skb_put_data(skb, reset, sizeof(reset));
+	r = nxp_nci_fw_write_raw(info, ven_cfg_low, sizeof(ven_cfg_low));
+	if (r < 0)
+		return r;
+	msleep(80);
 
-	r = info->phy_ops->write(info->phy_id, skb);
-	kfree_skb(skb);
+	r = nxp_nci_fw_write_raw(info, reset, sizeof(reset));
 	if (r < 0)
 		return r;
 
