@@ -17,7 +17,7 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
 | CPU / SM8750 | 工作 | 6× Cortex/Oryon little + 2× prime；cpufreq/schedutil；EAS + energy model + uclamp |
 | 显示 BOE AA590 | 工作 | 1264×2780，120/90/60 Hz，DSC 1.2，ESD 轮询与恢复，HDR EDID |
 | 面板 HBM / LHBM | 工作 | 全局 HBM + 屏下指纹局部 HBM（`local_hbm`） |
-| 息屏显示 AOD | 工作 | 原厂 LP1/NOLP 命令；`ambient` 开关；环境光自适应；60 秒后最低亮度；5 分钟后全黑 |
+| 息屏显示 AOD | 工作（固定亮度） | 原厂 LP1/NOLP 命令；`ambient` 开关；固定 AOD 亮度 `0x0dbb`；自动亮度和超时阶段暂未启用 |
 | 触控 Synaptics S3910 | 工作 | SPI4，GENI SPI 内置 |
 | USB | 工作 | ConfigFS gadget：RNDIS + ACM；`hummer-serial-shell.service` 保留 |
 | UFS 存储 | 工作 | GPT 按 PARTNAME 访问 |
@@ -56,10 +56,7 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
   - DSC 1.2 参数按原厂 qcom 值修正
   - 全局 HBM、屏下指纹局部 HBM、局部 alpha 调光
   - ESD 检查与自动恢复
-  - 息屏显示 LP1/NOLP 状态机
-  - `ambient_brightness` 动态即时更新
-  - 环境光 lux → LP1 亮度映射
-  - AOD 三阶段：自适应 → 60 秒最低可见亮度 `0x0a81` → 300 秒全黑
+  - 息屏显示 LP1/NOLP 状态机（固定亮度 `0x0dbb`）
 - 相机：IMX906 / IMX355 / OV02B10 / IMX471 驱动与 media 拓扑，高像素模式、四摄切换
 - 音频：WCD9395 UCM、SIA91xx 功放、通话与录音路径
 - 网络：ath12k Wi-Fi、qca 蓝牙、rmnet/IPA、WireGuard、BBR、VSOCKETS、nftables
@@ -84,21 +81,18 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
 - Wi-Fi 7 MLO、5 GHz HE+TKIP 兼容性
 - GNSS 室内定位未验证
 - 三段式滑块中档隐私模式（禁用相机/麦克风 + 震动模式）尚未实现
-- AOD 状态下短按电源键直接转全黑（当前由 AOD 计时器在 T2 后转全黑）
+- AOD 自动亮度、超时最低亮度和超时全黑暂未启用（固定亮度 AOD）
+- AOD 状态下短按电源键直接转全黑尚未实现
 - 原厂私有 HMBIRD 调度器未移植；当前使用 mainline sched_ext + `aleph2`
 - 原厂 `oplus_chg_v2` 永不加载；充电保持保守策略
 
 ## 息屏显示（AOD）行为
 
-AA590 驱动实现原厂 LP1 / NOLP 命令和 AOD 状态机：
+AA590 驱动实现原厂 LP1 / NOLP 命令：
 
 ```text
-进入 AOD
-  phase 1: 环境光自适应亮度（0x0a81 .. 0x0dbb）
-  超过 ambient_dim_sec（默认 60 秒）
-  phase 2: 降到原厂最低可见 AOD 亮度 0x0a81
-  超过 ambient_off_sec（默认 300 秒）
-  phase 3: 退出 LP1 并关闭显示，保持锁屏全黑
+进入 AOD -> LP1（DCS idle mode，固定亮度 0x0dbb）
+唤醒/退出 AOD -> NOLP（退出 idle，恢复背光）
 ```
 
 接口：
@@ -106,24 +100,19 @@ AA590 驱动实现原厂 LP1 / NOLP 命令和 AOD 状态机：
 ```text
 /sys/module/panel_oneplus_hummer_aa590/parameters/ambient
 /sys/module/panel_oneplus_hummer_aa590/parameters/ambient_brightness
-/sys/module/panel_oneplus_hummer_aa590/parameters/ambient_lux
-/sys/module/panel_oneplus_hummer_aa590/parameters/ambient_dim_sec
-/sys/module/panel_oneplus_hummer_aa590/parameters/ambient_off_sec
-/sys/module/panel_oneplus_hummer_aa590/parameters/ambient_phase
 ```
 
-boot tail 中的 `hummer-aod-brightness.service` 在 `ambient=1` 时从 `steinerd` 读取环境光并写入 `ambient_lux`；离开 AOD 后停止占用光线传感器。
+自动亮度、环境光 lux 输入、超时最低亮度和超时全黑已从内核移除；
+tail 中不再包含 `hummer-aod-brightness.service`。
 
-## 传感器与 AOD 亮度链路
+## 传感器链路
 
 ```text
-TCS3720 / wise_rgb
+TCS3720 / BMI26x / AK0991x
   → ADSP SEE sensor core
   → QRTR service 400
   → steinerd（org.steinerd.Sensors1）
-  → hummer-aod-brightness（tail 服务）
-  → /sys/module/panel_oneplus_hummer_aa590/parameters/ambient_lux
-  → AA590 驱动 LP1 AOD 亮度
+  → Denial（方向、自动常规亮度、距离等）
 ```
 
 `steinerd` 当前提供：
