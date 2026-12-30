@@ -130,14 +130,14 @@ static void nxp_nci_se_io_cb(void *context, struct sk_buff *skb, int err)
 	kfree_skb(skb);
 }
 
-static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
+static int nxp_nci_se_conn_proto(struct nci_dev *ndev, u8 se_idx, u8 proto)
 {
 	struct core_conn_create_dest_spec_params *dest_params;
 	struct dest_spec_params spec_params;
 	int conn_id, r;
 
 	spec_params.id = se_idx;
-	spec_params.protocol = NCI_NFCEE_INTERFACE_APDU;
+	spec_params.protocol = proto;
 
 	conn_id = nci_get_conn_info_by_dest_type_params(ndev,
 							NCI_DESTINATION_NFCEE,
@@ -165,6 +165,17 @@ static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
 							NCI_DESTINATION_NFCEE,
 							&spec_params);
 	return conn_id < 0 ? -EPROTO : conn_id;
+}
+
+static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
+{
+	int conn_id;
+
+	conn_id = nxp_nci_se_conn_proto(ndev, se_idx, NCI_NFCEE_INTERFACE_APDU);
+	if (conn_id < 0 && se_idx == NXP_NCI_NFCEE_ESE_ID)
+		conn_id = nxp_nci_se_conn_proto(ndev, se_idx,
+						NCI_NFCEE_INTERFACE_HCI_ACCESS);
+	return conn_id;
 }
 
 static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
