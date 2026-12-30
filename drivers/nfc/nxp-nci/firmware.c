@@ -250,7 +250,13 @@ int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name)
 	if (r < 0)
 		goto fw_download_exit;
 
+	/*
+	 * Drop info_lock while entering download mode: the IRQ thread needs
+	 * it to consume the NCI reset response from the controller.
+	 */
+	mutex_unlock(&info->info_lock);
 	r = nxp_nci_fw_enter_dl(info);
+	mutex_lock(&info->info_lock);
 	if (r < 0) {
 		release_firmware(fw_info->fw);
 		goto fw_download_exit;
