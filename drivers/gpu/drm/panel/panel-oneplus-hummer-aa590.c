@@ -19,6 +19,7 @@
 #include <linux/string.h>
 #include <linux/fp_illumination.h>
 #include <linux/kref.h>
+#include <linux/math64.h>
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/sysfs.h>
@@ -67,6 +68,10 @@ struct panel_hummer_aa590 {
 	bool enabled;
 	bool idle;
 	bool retained;
+	/* AOD state machine: 1 adaptive, 2 minimum brightness, 3 panel black. */
+	unsigned int aod_phase;
+	unsigned int aod_level;
+	struct delayed_work aod_work;
 };
 
 /* Stock oplus,pwm-switch-mode0-states-info = <2 1162 1>. */
@@ -91,9 +96,44 @@ static const struct kernel_param_ops panel_hummer_aa590_ambient_ops = {
 module_param_cb(ambient, &panel_hummer_aa590_ambient_ops, &ambient, 0644);
 MODULE_PARM_DESC(ambient, "Blank into LP1 always-on mode, keeping the last frame lit");
 
-static uint ambient_brightness = 0x0dbb;
-module_param(ambient_brightness, uint, 0644);
-MODULE_PARM_DESC(ambient_brightness, "Brightness code written on entering LP1 (stock 0x0dbb)");
+/* Stock AOD low/high brightness codes from the AA590 DT. */
+#define AA590_AOD_LOW		0x0a81
+#define AA590_AOD_HIGH		0x0dbb
+#define AA590_AOD_LUX_HALF	50
+
+static uint ambient_brightness = AA590_AOD_HIGH;
+static int panel_hummer_aa590_set_ambient_brightness(const char *val,
+						     const struct kernel_param *kp);
+static const struct kernel_param_ops panel_hummer_aa590_ambient_brightness_ops = {
+	.set = panel_hummer_aa590_set_ambient_brightness,
+	.get = param_get_uint,
+};
+module_param_cb(ambient_brightness, &panel_hummer_aa590_ambient_brightness_ops,
+		&ambient_brightness, 0644);
+MODULE_PARM_DESC(ambient_brightness, "Brightness code written while in LP1 (stock AOD low 0x0a81, high 0x0dbb)");
+
+static int panel_hummer_aa590_set_ambient_lux(const char *val,
+					      const struct kernel_param *kp);
+static const struct kernel_param_ops panel_hummer_aa590_ambient_lux_ops = {
+	.set = panel_hummer_aa590_set_ambient_lux,
+	.get = param_get_uint,
+};
+static uint ambient_lux;
+module_param_cb(ambient_lux, &panel_hummer_aa590_ambient_lux_ops,
+		&ambient_lux, 0644);
+MODULE_PARM_DESC(ambient_lux, "Ambient light in lux used to adapt LP1 brightness in AOD phase 1");
+
+static uint ambient_dim_sec = 90;
+module_param(ambient_dim_sec, uint, 0644);
+MODULE_PARM_DESC(ambient_dim_sec, "Seconds in AOD before dimming to the stock low code (0 disables)");
+
+static uint ambient_off_sec = 900;
+module_param(ambient_off_sec, uint, 0644);
+MODULE_PARM_DESC(ambient_off_sec, "Seconds in AOD before turning the panel black (0 disables)");
+
+static uint ambient_phase;
+module_param(ambient_phase, uint, 0444);
+MODULE_PARM_DESC(ambient_phase, "AOD phase: 0 normal, 1 adaptive, 2 minimum, 3 black");
 
 static uint ambient_settle_ms = 150;
 module_param(ambient_settle_ms, uint, 0644);
@@ -105,6 +145,14 @@ MODULE_PARM_DESC(ambient_exit_ms, "Wait after exiting LP1 idle mode");
 
 /* The one panel, for the ambient parameter. */
 static struct panel_hummer_aa590 *panel_hummer_aa590_ctx;
+
+static unsigned int panel_hummer_aa590_lux_to_level(u32 lux)
+{
+	u64 span = AA590_AOD_HIGH - AA590_AOD_LOW;
+
+	return AA590_AOD_LOW +
+	       div_u64(span * lux, (u64)lux + AA590_AOD_LUX_HALF);
+}
 
 static inline
 struct panel_hummer_aa590 *to_panel_hummer_aa590(struct drm_panel *panel)
@@ -1523,6 +1571,143 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static int panel_hummer_aa590_aod_set_level_locked(struct panel_hummer_aa590 *ctx,
+						   unsigned int level)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00,
+					 level >> 8, level & 0xff);
+	return dsi_ctx.accum_err;
+}
+
+static void panel_hummer_aa590_aod_schedule(struct panel_hummer_aa590 *ctx)
+{
+	unsigned long delay = 0;
+
+	cancel_delayed_work(&ctx->aod_work);
+	if (!READ_ONCE(ambient) || !ctx->idle)
+		return;
+	if (ctx->aod_phase == 1 && ambient_dim_sec) {
+		delay = (unsigned long)ambient_dim_sec * HZ;
+	} else if (ctx->aod_phase == 2 && ambient_off_sec) {
+		delay = (unsigned long)ambient_off_sec * HZ;
+	}
+	if (delay)
+		schedule_delayed_work(&ctx->aod_work, delay);
+}
+
+static void panel_hummer_aa590_aod_work(struct work_struct *work)
+{
+	struct panel_hummer_aa590 *ctx = container_of(to_delayed_work(work),
+		struct panel_hummer_aa590, aod_work);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	int ret = 0;
+
+	mutex_lock(&ctx->dsi_lock);
+	if (!READ_ONCE(ambient)) {
+		ctx->aod_phase = 0;
+		WRITE_ONCE(ambient_phase, 0);
+		mutex_unlock(&ctx->dsi_lock);
+		return;
+	}
+
+	if (ctx->aod_phase == 1) {
+		ctx->aod_phase = 2;
+		ctx->aod_level = AA590_AOD_LOW;
+		if (ctx->idle) {
+			ret = panel_hummer_aa590_aod_set_level_locked(ctx,
+								      AA590_AOD_LOW);
+			if (!ret) {
+				WRITE_ONCE(ambient_phase, 2);
+				dev_info(&ctx->dsi->dev,
+					 "AOD dimmed to stock low code 0x%04x\n",
+					 AA590_AOD_LOW);
+			}
+		}
+		/* Re-evaluate below: dim may have been skipped if disabled. */
+	} else if (ctx->aod_phase == 2) {
+		if (ctx->idle) {
+			ret = panel_hummer_aa590_idle_off(ctx);
+			if (!ret) {
+				ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+				mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+				ret = dsi_ctx.accum_err;
+			}
+			if (!ret) {
+				ctx->idle = false;
+				ctx->enabled = false;
+				ctx->retained = true;
+				ctx->aod_phase = 3;
+				WRITE_ONCE(ambient_phase, 3);
+				dev_info(&ctx->dsi->dev,
+					 "AOD timeout: panel black, staying locked\n");
+			}
+		}
+	}
+	if (ret)
+		dev_err(&ctx->dsi->dev, "AOD phase transition failed: %d\n", ret);
+	if (ctx->idle && READ_ONCE(ambient))
+		panel_hummer_aa590_aod_schedule(ctx);
+	mutex_unlock(&ctx->dsi_lock);
+}
+
+static int panel_hummer_aa590_set_ambient_brightness(const char *val,
+						     const struct kernel_param *kp)
+{
+	struct panel_hummer_aa590 *ctx = READ_ONCE(panel_hummer_aa590_ctx);
+	unsigned int level;
+	int ret;
+
+	ret = kstrtouint(val, 0, &level);
+	if (ret)
+		return ret;
+	if (level < 1 || level > 0x0fff)
+		return -EINVAL;
+
+	WRITE_ONCE(ambient_brightness, level);
+	if (!ctx)
+		return 0;
+
+	ret = 0;
+	mutex_lock(&ctx->dsi_lock);
+	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient)) {
+		ctx->aod_level = level;
+		ret = panel_hummer_aa590_aod_set_level_locked(ctx, level);
+	}
+	mutex_unlock(&ctx->dsi_lock);
+	return ret;
+}
+
+static int panel_hummer_aa590_set_ambient_lux(const char *val,
+					      const struct kernel_param *kp)
+{
+	struct panel_hummer_aa590 *ctx = READ_ONCE(panel_hummer_aa590_ctx);
+	unsigned int lux, level;
+	int ret;
+
+	ret = kstrtouint(val, 0, &lux);
+	if (ret)
+		return ret;
+
+	level = panel_hummer_aa590_lux_to_level(lux);
+	WRITE_ONCE(ambient_lux, lux);
+	WRITE_ONCE(ambient_brightness, level);
+	if (!ctx)
+		return 0;
+
+	ret = 0;
+	mutex_lock(&ctx->dsi_lock);
+	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient)) {
+		ctx->aod_level = level;
+		ret = panel_hummer_aa590_aod_set_level_locked(ctx, level);
+	}
+	mutex_unlock(&ctx->dsi_lock);
+	return ret;
+}
+
 static int panel_hummer_aa590_set_ambient(const char *val,
 					  const struct kernel_param *kp)
 {
@@ -1538,6 +1723,7 @@ static int panel_hummer_aa590_set_ambient(const char *val,
 	if (on || !ctx)
 		return 0;
 
+	cancel_delayed_work_sync(&ctx->aod_work);
 	mutex_lock(&ctx->dsi_lock);
 	if (ctx->enabled && ctx->idle) {
 		ret = panel_hummer_aa590_idle_off(ctx);
@@ -1548,11 +1734,13 @@ static int panel_hummer_aa590_set_ambient(const char *val,
 	} else {
 		ret = 0;
 	}
+	ctx->aod_phase = 0;
+	WRITE_ONCE(ambient_phase, 0);
 	mutex_unlock(&ctx->dsi_lock);
 
 	if (!ret && ctx->panel.backlight)
 		panel_hummer_aa590_bl_update_status(ctx->panel.backlight);
-	if (ctx->panel_on)
+	if (ctx->panel_on && !ctx->idle)
 		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(2000));
 	drm_panel_wake_followers(&ctx->panel);
 
@@ -1749,11 +1937,24 @@ static int panel_hummer_aa590_enable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->dsi_lock);
 	if (ctx->retained) {
+		/*
+		 * Phase 3 is the timeout-black AOD: the minute clock redraw
+		 * still comes through enable(), but must leave the panel off.
+		 */
+		if (ctx->aod_phase == 3 && READ_ONCE(ambient)) {
+			ctx->enabled = false;
+			panel->followers_suppressed = true;
+			mutex_unlock(&ctx->dsi_lock);
+			return 0;
+		}
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 		if (ctx->idle && !READ_ONCE(ambient)) {
 			ret = panel_hummer_aa590_idle_off(ctx);
-			if (!ret)
+			if (!ret) {
 				ctx->idle = false;
+				ctx->aod_phase = 0;
+				WRITE_ONCE(ambient_phase, 0);
+			}
 		}
 		if (!ret) {
 			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
@@ -1784,22 +1985,37 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
 	int ret;
 
-	/* Stop ESD polling before taking the DSI lock it may be waiting for. */
+	/* Stop ESD/AOD timers before taking the DSI lock they may wait for. */
 	cancel_delayed_work_sync(&ctx->esd_work);
+	cancel_delayed_work_sync(&ctx->aod_work);
 
 	mutex_lock(&ctx->dsi_lock);
 	ctx->enabled = false;
 	panel->followers_suppressed = false;
 	if (READ_ONCE(ambient)) {
-		u16 level = min_t(uint, ambient_brightness, 0x0fff);
+		u16 level = clamp_t(unsigned int, READ_ONCE(ambient_brightness),
+				    AA590_AOD_LOW, AA590_AOD_HIGH);
 
+		if (ctx->aod_phase == 3) {
+			/* Already black after T2; keep it black until wake. */
+			ctx->idle = false;
+			ctx->retained = true;
+			ctx->panel_on = true;
+			mutex_unlock(&ctx->dsi_lock);
+			return 0;
+		}
 		ret = panel_hummer_aa590_idle_on(ctx, level);
 		if (!ret) {
 			ctx->idle = true;
 			ctx->retained = true;
 			ctx->panel_on = true;
+			ctx->aod_phase = ambient_dim_sec ? 1 : 2;
+			ctx->aod_level = level;
+			WRITE_ONCE(ambient_phase, ctx->aod_phase);
 			dev_info(&ctx->dsi->dev,
-				 "blank into LP1 idle mode at 0x%04x\n", level);
+				 "blank into LP1 idle mode at 0x%04x (phase %u)\n",
+				 level, ctx->aod_phase);
+			panel_hummer_aa590_aod_schedule(ctx);
 			mutex_unlock(&ctx->dsi_lock);
 			return 0;
 		}
@@ -1827,7 +2043,10 @@ static int panel_hummer_aa590_unprepare(struct drm_panel *panel)
 
 	ctx->panel_on = false;
 	ctx->idle = false;
+	ctx->aod_phase = 0;
+	WRITE_ONCE(ambient_phase, 0);
 	cancel_delayed_work_sync(&ctx->esd_work);
+	cancel_delayed_work_sync(&ctx->aod_work);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 
@@ -1959,7 +2178,7 @@ static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	mutex_lock(&ctx->dsi_lock);
-	if (!ctx->panel_on || ctx->idle ||
+	if (!ctx->panel_on || ctx->idle || ctx->aod_phase == 3 ||
 	    (READ_ONCE(ambient) && backlight_is_blank(bl))) {
 		mutex_unlock(&ctx->dsi_lock);
 		return 0;
@@ -2584,6 +2803,7 @@ static int panel_hummer_aa590_probe(struct mipi_dsi_device *dsi)
 	WRITE_ONCE(panel_hummer_aa590_ctx, ctx);
 	mutex_init(&ctx->dsi_lock);
 	INIT_DELAYED_WORK(&ctx->esd_work, panel_hummer_aa590_esd_work);
+	INIT_DELAYED_WORK(&ctx->aod_work, panel_hummer_aa590_aod_work);
 
 	ctx->lhbm_alpha = AA590_LHBM_ALPHA;
 	ctx->lhbm_code = 0x03;
@@ -2662,7 +2882,9 @@ static void panel_hummer_aa590_remove(struct mipi_dsi_device *dsi)
 		ctx->panel_on = false;
 		ctx->idle = false;
 		ctx->retained = false;
+		ctx->aod_phase = 0;
 		cancel_delayed_work_sync(&ctx->esd_work);
+		cancel_delayed_work_sync(&ctx->aod_work);
 	}
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
