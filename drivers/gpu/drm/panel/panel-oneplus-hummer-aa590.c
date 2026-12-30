@@ -114,6 +114,14 @@ static bool ambient_onepulse;
 module_param(ambient_onepulse, bool, 0644);
 MODULE_PARM_DESC(ambient_onepulse, "Use stock aod-off-compensation-onepulse on AOD exit");
 
+static bool ambient_onepulse_comp;
+module_param_named(ambient_compensation, ambient_onepulse_comp, bool, 0644);
+MODULE_PARM_DESC(ambient_compensation, "Send stock aod-off compensation sequence on AOD exit");
+
+static bool ambient_hs;
+module_param(ambient_hs, bool, 0644);
+MODULE_PARM_DESC(ambient_hs, "Send LP1/NOLP/AOD commands in HS sync mode instead of LPM");
+
 /* Stock PWM-compatible delay after an AOD off (at least one frame). */
 #define AA590_AOD_OFF_PWM_MS	18
 
@@ -1490,7 +1498,10 @@ static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	panel_hummer_aa590_ibb_mode(ctx, false);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (ambient_hs)
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	else
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x08, 0x00);
@@ -1652,7 +1663,10 @@ static void panel_hummer_aa590_ultra_low_power(struct panel_hummer_aa590 *ctx,
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (ambient_hs)
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	else
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x2d);
 	if (on)
 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x1d, 0x00);
@@ -1686,8 +1700,10 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	if (ambient_ultra_low_power)
 		panel_hummer_aa590_ultra_low_power(ctx, false);
 	panel_hummer_aa590_ibb_mode(ctx, true);
-	/* Stock NOLP command state is dsi_hs_sync1_mode. */
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	if (ambient_hs)
+		ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	else
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
@@ -1699,10 +1715,12 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	if (dsi_ctx.accum_err)
 		return dsi_ctx.accum_err;
 
-	if (ambient_onepulse)
-		panel_hummer_aa590_aod_off_onepulse(ctx);
-	else
-		panel_hummer_aa590_aod_off_compensation(ctx);
+	if (ambient_onepulse_comp) {
+		if (ambient_onepulse)
+			panel_hummer_aa590_aod_off_onepulse(ctx);
+		else
+			panel_hummer_aa590_aod_off_compensation(ctx);
+	}
 
 	/* Stock OFP black-frame hold before display on / backlight recovery. */
 	msleep(panel_hummer_aa590_aod_off_black_ms(ctx));
