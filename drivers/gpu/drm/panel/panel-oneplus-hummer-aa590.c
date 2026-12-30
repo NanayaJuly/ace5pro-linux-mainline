@@ -63,12 +63,48 @@ struct panel_hummer_aa590 {
 	u8 esd_last;
 	u8 esd_fail;
 	u32 esd_recoveries;
+	/* Always-on display: panel is initialized and kept in DCS idle mode. */
+	bool enabled;
+	bool idle;
+	bool retained;
 };
 
 /* Stock oplus,pwm-switch-mode0-states-info = <2 1162 1>. */
 #define AA590_PWM_THRESHOLD	1162
 #define AA590_PWM_L2		1
 #define AA590_PWM_L3		2
+
+/*
+ * Always-on display, set by the compositor while its lock screen shows the
+ * always-on picture. Blanking then enters the panel's stock LP1 idle mode at
+ * ambient_brightness instead of display-off and sleep, so the panel keeps the
+ * last frame in its own memory. Unblanking while ambient stays set only sends
+ * display-on; clearing ambient exits idle mode with stock NOLP.
+ */
+static bool ambient;
+static int panel_hummer_aa590_set_ambient(const char *val,
+					  const struct kernel_param *kp);
+static const struct kernel_param_ops panel_hummer_aa590_ambient_ops = {
+	.set = panel_hummer_aa590_set_ambient,
+	.get = param_get_bool,
+};
+module_param_cb(ambient, &panel_hummer_aa590_ambient_ops, &ambient, 0644);
+MODULE_PARM_DESC(ambient, "Blank into LP1 always-on mode, keeping the last frame lit");
+
+static uint ambient_brightness = 0x0dbb;
+module_param(ambient_brightness, uint, 0644);
+MODULE_PARM_DESC(ambient_brightness, "Brightness code written on entering LP1 (stock 0x0dbb)");
+
+static uint ambient_settle_ms = 150;
+module_param(ambient_settle_ms, uint, 0644);
+MODULE_PARM_DESC(ambient_settle_ms, "Wait after entering LP1 idle mode");
+
+static uint ambient_exit_ms = 50;
+module_param(ambient_exit_ms, uint, 0644);
+MODULE_PARM_DESC(ambient_exit_ms, "Wait after exiting LP1 idle mode");
+
+/* The one panel, for the ambient parameter. */
+static struct panel_hummer_aa590 *panel_hummer_aa590_ctx;
 
 static inline
 struct panel_hummer_aa590 *to_panel_hummer_aa590(struct drm_panel *panel)
@@ -1424,6 +1460,105 @@ static int panel_hummer_aa590_on(struct panel_hummer_aa590 *ctx)
 	return dsi_ctx.accum_err;
 }
 
+static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl);
+
+/*
+ * Stock LP1 sequence: program the AOD low-power register set, enter DCS idle
+ * mode (0x39), then write the 32-bit AOD brightness (0x0dbb = AOD high mode).
+ * Keep the host link in LP mode as the stock LP1 command state is LP11.
+ */
+static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x08, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x78);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x53);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85, 0xcc, 0xe1);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x83,
+				     0x00, 0x00, 0x40, 0x04, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x0b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x0b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa7, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x51);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2,
+				     0x46, 0x46, 0x46, 0x46, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x39, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8b, 0x78);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00,
+					 level >> 8, level & 0xff);
+	mipi_dsi_msleep(&dsi_ctx, ambient_settle_ms);
+
+	return dsi_ctx.accum_err;
+}
+
+/* Stock NOLP sequence: leave DCS idle mode (0x38), then clear brightness. */
+static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x38, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51,
+				     0x00, 0x00, 0x00, 0x00);
+	mipi_dsi_msleep(&dsi_ctx, ambient_exit_ms);
+
+	return dsi_ctx.accum_err;
+}
+
+static int panel_hummer_aa590_set_ambient(const char *val,
+					  const struct kernel_param *kp)
+{
+	struct panel_hummer_aa590 *ctx = READ_ONCE(panel_hummer_aa590_ctx);
+	bool on;
+	int ret;
+
+	ret = kstrtobool(val, &on);
+	if (ret)
+		return ret;
+
+	WRITE_ONCE(ambient, on);
+	if (on || !ctx)
+		return 0;
+
+	mutex_lock(&ctx->dsi_lock);
+	if (ctx->enabled && ctx->idle) {
+		ret = panel_hummer_aa590_idle_off(ctx);
+		if (!ret) {
+			ctx->idle = false;
+			dev_info(&ctx->dsi->dev, "LP1 idle mode off\n");
+		}
+	} else {
+		ret = 0;
+	}
+	mutex_unlock(&ctx->dsi_lock);
+
+	if (!ret && ctx->panel.backlight)
+		panel_hummer_aa590_bl_update_status(ctx->panel.backlight);
+	if (ctx->panel_on)
+		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(2000));
+	drm_panel_wake_followers(&ctx->panel);
+
+	return ret;
+}
+
 static int panel_hummer_aa590_off(struct panel_hummer_aa590 *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
@@ -1504,7 +1639,7 @@ static void panel_hummer_aa590_esd_work(struct work_struct *work)
 		return;
 
 	mutex_lock(&ctx->dsi_lock);
-	if (!ctx->panel_on) {
+	if (!ctx->panel_on || ctx->idle) {
 		mutex_unlock(&ctx->dsi_lock);
 		return;
 	}
@@ -1550,7 +1685,7 @@ static void panel_hummer_aa590_esd_work(struct work_struct *work)
 	if (recovered && ctx->panel.backlight)
 		panel_hummer_aa590_bl_update_status(ctx->panel.backlight);
 
-	if (ctx->panel_on)
+	if (ctx->panel_on && !ctx->idle)
 		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(2000));
 }
 
@@ -1560,6 +1695,10 @@ static int panel_hummer_aa590_prepare(struct drm_panel *panel)
 	struct device *dev = &ctx->dsi->dev;
 	struct drm_dsc_picture_parameter_set pps;
 	int ret;
+
+	/* A retained panel is still initialized (normal or LP1 idle mode). */
+	if (ctx->retained)
+		return 0;
 
 	ret = regulator_bulk_enable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
 	if (ret < 0) {
@@ -1598,9 +1737,46 @@ static int panel_hummer_aa590_prepare(struct drm_panel *panel)
 	ctx->panel_on = true;
 	if (ctx->panel.backlight)
 		panel_hummer_aa590_bl_update_status(ctx->panel.backlight);
-	schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(2000));
 
 	return 0;
+}
+
+static int panel_hummer_aa590_enable(struct drm_panel *panel)
+{
+	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	int ret = 0;
+
+	mutex_lock(&ctx->dsi_lock);
+	if (ctx->retained) {
+		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+		if (ctx->idle && !READ_ONCE(ambient)) {
+			ret = panel_hummer_aa590_idle_off(ctx);
+			if (!ret)
+				ctx->idle = false;
+		}
+		if (!ret) {
+			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
+			ret = dsi_ctx.accum_err;
+		}
+		if (!ret) {
+			ctx->retained = false;
+			ctx->panel_on = true;
+		} else {
+			dev_err(&ctx->dsi->dev,
+				"failed to wake retained panel: %d\n", ret);
+		}
+	}
+	ctx->enabled = !ret;
+	panel->followers_suppressed = !ret && ctx->idle && READ_ONCE(ambient);
+	if (!ret && !ctx->idle)
+		schedule_delayed_work(&ctx->esd_work, msecs_to_jiffies(2000));
+	mutex_unlock(&ctx->dsi_lock);
+
+	if (!ret && ctx->panel.backlight)
+		panel_hummer_aa590_bl_update_status(ctx->panel.backlight);
+
+	return ret;
 }
 
 static int panel_hummer_aa590_disable(struct drm_panel *panel)
@@ -1608,12 +1784,36 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
 	int ret;
 
+	/* Stop ESD polling before taking the DSI lock it may be waiting for. */
+	cancel_delayed_work_sync(&ctx->esd_work);
+
+	mutex_lock(&ctx->dsi_lock);
+	ctx->enabled = false;
+	panel->followers_suppressed = false;
+	if (READ_ONCE(ambient)) {
+		u16 level = min_t(uint, ambient_brightness, 0x0fff);
+
+		ret = panel_hummer_aa590_idle_on(ctx, level);
+		if (!ret) {
+			ctx->idle = true;
+			ctx->retained = true;
+			ctx->panel_on = true;
+			dev_info(&ctx->dsi->dev,
+				 "blank into LP1 idle mode at 0x%04x\n", level);
+			mutex_unlock(&ctx->dsi_lock);
+			return 0;
+		}
+		dev_err(&ctx->dsi->dev,
+			"failed to enter LP1 idle mode: %d; powering off\n", ret);
+	}
 	/* Stop brightness writes before the panel leaves the active state. */
 	ctx->panel_on = false;
-	cancel_delayed_work_sync(&ctx->esd_work);
+	ctx->idle = false;
+	ctx->retained = false;
 	ret = panel_hummer_aa590_off(ctx);
 	if (ret < 0)
 		dev_err(&ctx->dsi->dev, "Failed to un-initialize panel: %d\n", ret);
+	mutex_unlock(&ctx->dsi_lock);
 
 	return ret;
 }
@@ -1622,7 +1822,11 @@ static int panel_hummer_aa590_unprepare(struct drm_panel *panel)
 {
 	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
 
+	if (ctx->retained)
+		return 0;
+
 	ctx->panel_on = false;
+	ctx->idle = false;
 	cancel_delayed_work_sync(&ctx->esd_work);
 	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
 	regulator_bulk_disable(ARRAY_SIZE(ctx->supplies), ctx->supplies);
@@ -1734,6 +1938,7 @@ static int panel_hummer_aa590_get_modes(struct drm_panel *panel,
 
 static const struct drm_panel_funcs panel_hummer_aa590_panel_funcs = {
 	.prepare = panel_hummer_aa590_prepare,
+	.enable = panel_hummer_aa590_enable,
 	.disable = panel_hummer_aa590_disable,
 	.unprepare = panel_hummer_aa590_unprepare,
 	.get_modes = panel_hummer_aa590_get_modes,
@@ -1754,7 +1959,8 @@ static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl)
 		return 0;
 
 	mutex_lock(&ctx->dsi_lock);
-	if (!ctx->panel_on) {
+	if (!ctx->panel_on || ctx->idle ||
+	    (READ_ONCE(ambient) && backlight_is_blank(bl))) {
 		mutex_unlock(&ctx->dsi_lock);
 		return 0;
 	}
@@ -2375,6 +2581,7 @@ static int panel_hummer_aa590_probe(struct mipi_dsi_device *dsi)
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
+	WRITE_ONCE(panel_hummer_aa590_ctx, ctx);
 	mutex_init(&ctx->dsi_lock);
 	INIT_DELAYED_WORK(&ctx->esd_work, panel_hummer_aa590_esd_work);
 
@@ -2450,7 +2657,11 @@ static void panel_hummer_aa590_remove(struct mipi_dsi_device *dsi)
 	int ret;
 
 	if (ctx) {
+		if (READ_ONCE(panel_hummer_aa590_ctx) == ctx)
+			WRITE_ONCE(panel_hummer_aa590_ctx, NULL);
 		ctx->panel_on = false;
+		ctx->idle = false;
+		ctx->retained = false;
 		cancel_delayed_work_sync(&ctx->esd_work);
 	}
 	ret = mipi_dsi_detach(dsi);
