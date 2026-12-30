@@ -67,6 +67,7 @@ struct panel_hummer_aa590 {
 	bool enabled;
 	bool idle;
 	bool retained;
+	ktime_t aod_enter_time;
 };
 
 /* Stock oplus,pwm-switch-mode0-states-info = <2 1162 1>. */
@@ -1518,6 +1519,7 @@ static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00,
 					 level >> 8, level & 0xff);
 	mipi_dsi_msleep(&dsi_ctx, ambient_settle_ms);
+	ctx->aod_enter_time = ktime_get();
 
 	return dsi_ctx.accum_err;
 }
@@ -1567,10 +1569,31 @@ static int panel_hummer_aa590_aod_off_compensation(struct panel_hummer_aa590 *ct
 	return dsi_ctx.accum_err;
 }
 
+static unsigned int panel_hummer_aa590_aod_off_black_ms(struct panel_hummer_aa590 *ctx)
+{
+	switch (panel_hummer_aa590_get_refresh(ctx)) {
+	case PANEL_AA590_REFRESH_90:
+		return 45; /* ofp-aod-off-black-frame-total-time */
+	case PANEL_AA590_REFRESH_60:
+		return 59;
+	default:
+		return 42;
+	}
+}
+
 /* Stock NOLP sequence: leave DCS idle mode (0x38), then clear brightness. */
 static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	u64 elapsed_ms = ctx->aod_enter_time ?
+		ktime_ms_delta(ktime_get(), ctx->aod_enter_time) : 0;
+
+	/*
+	 * Stock oplus_panel_set_nolp_pre keeps a minimum interval between
+	 * entering and leaving AOD before sending NOLP.
+	 */
+	if (elapsed_ms < ambient_exit_ms)
+		msleep(ambient_exit_ms - elapsed_ms);
 
 	/* Stock NOLP command state is dsi_hs_sync1_mode. */
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
@@ -1585,7 +1608,16 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	if (dsi_ctx.accum_err)
 		return dsi_ctx.accum_err;
 
-	return panel_hummer_aa590_aod_off_compensation(ctx);
+	if (panel_hummer_aa590_aod_off_compensation(ctx))
+		return -EIO;
+
+	/* Stock OFP black-frame hold before display on / backlight recovery. */
+	msleep(panel_hummer_aa590_aod_off_black_ms(ctx));
+	ctx->aod_enter_time = 0;
+	/* Compensation rewrites PWM registers: resync on the next brightness set. */
+	ctx->pwm_first = true;
+
+	return 0;
 }
 
 static int panel_hummer_aa590_set_ambient(const char *val,
