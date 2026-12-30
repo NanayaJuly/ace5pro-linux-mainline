@@ -208,7 +208,7 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 		if (r < 0)
 			return r;
 		info->mode = NXP_NCI_MODE_NCI;
-		msleep(20);
+		msleep(120);
 	}
 
 	skb = alloc_skb(sizeof(reset), GFP_KERNEL);
@@ -221,7 +221,7 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	if (r < 0)
 		return r;
 
-	msleep(50);
+	msleep(100);
 	return 0;
 }
 
@@ -332,6 +332,8 @@ void nxp_nci_fw_recv_frame(struct nci_dev *ndev, struct sk_buff *skb)
 	complete(&fw_info->cmd_completion);
 
 	if (skb) {
+		print_hex_dump_debug("nxp-fw-rsp: ", DUMP_PREFIX_NONE, 16, 1,
+				     skb->data, min(skb->len, 32), false);
 		if (nxp_nci_fw_check_crc(skb) != 0x00)
 			fw_info->cmd_result = -EBADMSG;
 		else
