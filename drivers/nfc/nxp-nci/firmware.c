@@ -221,7 +221,7 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	if (r < 0)
 		return r;
 
-	msleep(100);
+	msleep(300);
 	return 0;
 }
 
