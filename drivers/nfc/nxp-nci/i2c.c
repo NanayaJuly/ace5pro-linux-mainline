@@ -103,47 +103,44 @@ static int nxp_nci_i2c_fw_read(struct nxp_nci_i2c_phy *phy,
 			       struct sk_buff **skb)
 {
 	struct i2c_client *client = phy->i2c_dev;
-	size_t frame_len;
+	u8 buf[NCI_MAX_PACKET_SIZE];
+	size_t frame_len, total_len;
 	__be16 header;
 	int r;
 
-	r = i2c_master_recv(client, (u8 *) &header, NXP_NCI_FW_HDR_LEN);
-	if (r < 0) {
-		goto fw_read_exit;
-	} else if (r != NXP_NCI_FW_HDR_LEN) {
+	/*
+	 * The stock nq-nci driver lets the NXP HAL read a whole firmware
+	 * response buffer (up to NCI_MAX_PACKET_SIZE) in one I2C transfer.
+	 * Do the same here instead of splitting the header and payload into
+	 * two transfers.
+	 */
+	r = i2c_master_recv(client, buf, sizeof(buf));
+	if (r < 0)
+		return r;
+
+	if (r < NXP_NCI_FW_HDR_LEN) {
 		nfc_err(&client->dev, "Incorrect header length: %u\n", r);
-		r = -EBADMSG;
-		goto fw_read_exit;
+		return -EBADMSG;
 	}
 
+	memcpy(&header, buf, NXP_NCI_FW_HDR_LEN);
 	frame_len = (be16_to_cpu(header) & NXP_NCI_FW_FRAME_LEN_MASK) +
 		    NXP_NCI_FW_CRC_LEN;
+	total_len = NXP_NCI_FW_HDR_LEN + frame_len;
 
-	*skb = alloc_skb(NXP_NCI_FW_HDR_LEN + frame_len, GFP_KERNEL);
-	if (*skb == NULL) {
-		r = -ENOMEM;
-		goto fw_read_exit;
-	}
-
-	skb_put_data(*skb, &header, NXP_NCI_FW_HDR_LEN);
-
-	r = i2c_master_recv(client, skb_put(*skb, frame_len), frame_len);
-	if (r < 0) {
-		goto fw_read_exit_free_skb;
-	} else if (r != frame_len) {
+	if (r < total_len) {
 		nfc_err(&client->dev,
 			"Invalid frame length: %u (expected %zu)\n",
-			r, frame_len);
-		r = -EBADMSG;
-		goto fw_read_exit_free_skb;
+			r, total_len);
+		return -EBADMSG;
 	}
 
-	return 0;
+	*skb = alloc_skb(total_len, GFP_KERNEL);
+	if (!*skb)
+		return -ENOMEM;
 
-fw_read_exit_free_skb:
-	kfree_skb(*skb);
-fw_read_exit:
-	return r;
+	skb_put_data(*skb, buf, total_len);
+	return 0;
 }
 
 static int nxp_nci_i2c_nci_read(struct nxp_nci_i2c_phy *phy,
