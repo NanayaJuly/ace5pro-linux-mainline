@@ -1985,16 +1985,16 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
 	int ret;
 
-	/* Stop ESD/AOD timers before taking the DSI lock they may wait for. */
+	/* Stop ESD polling before taking the DSI lock it may be waiting for. */
 	cancel_delayed_work_sync(&ctx->esd_work);
-	cancel_delayed_work_sync(&ctx->aod_work);
+	if (!READ_ONCE(ambient))
+		cancel_delayed_work_sync(&ctx->aod_work);
 
 	mutex_lock(&ctx->dsi_lock);
 	ctx->enabled = false;
 	panel->followers_suppressed = false;
 	if (READ_ONCE(ambient)) {
-		u16 level = clamp_t(unsigned int, READ_ONCE(ambient_brightness),
-				    AA590_AOD_LOW, AA590_AOD_HIGH);
+		u16 level;
 
 		if (ctx->aod_phase == 3) {
 			/* Already black after T2; keep it black until wake. */
@@ -2004,18 +2004,29 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 			mutex_unlock(&ctx->dsi_lock);
 			return 0;
 		}
+		if (ctx->aod_phase == 2)
+			level = AA590_AOD_LOW;
+		else
+			level = clamp_t(unsigned int,
+					READ_ONCE(ambient_brightness),
+					AA590_AOD_LOW, AA590_AOD_HIGH);
 		ret = panel_hummer_aa590_idle_on(ctx, level);
 		if (!ret) {
+			bool entered = !ctx->aod_phase;
+
 			ctx->idle = true;
 			ctx->retained = true;
 			ctx->panel_on = true;
-			ctx->aod_phase = ambient_dim_sec ? 1 : 2;
-			ctx->aod_level = level;
-			WRITE_ONCE(ambient_phase, ctx->aod_phase);
-			dev_info(&ctx->dsi->dev,
-				 "blank into LP1 idle mode at 0x%04x (phase %u)\n",
-				 level, ctx->aod_phase);
-			panel_hummer_aa590_aod_schedule(ctx);
+			if (entered) {
+				ctx->aod_phase = ambient_dim_sec ? 1 : 2;
+				ctx->aod_level = level;
+				WRITE_ONCE(ambient_phase, ctx->aod_phase);
+				panel_hummer_aa590_aod_schedule(ctx);
+				dev_info(&ctx->dsi->dev,
+					 "blank into LP1 idle mode at 0x%04x (phase %u)\n",
+					 level, ctx->aod_phase);
+			}
+			/* A minute-clock redraw keeps the running phase/timer. */
 			mutex_unlock(&ctx->dsi_lock);
 			return 0;
 		}
