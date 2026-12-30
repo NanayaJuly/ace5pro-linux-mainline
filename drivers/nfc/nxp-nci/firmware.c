@@ -224,13 +224,21 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	static const u8 reset[] = { 0x20, 0x00, 0x01, 0x80 };
 	int r;
 
-	if (info->mode == NXP_NCI_MODE_COLD) {
-		r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_NCI);
-		if (r < 0)
-			return r;
-		info->mode = NXP_NCI_MODE_NCI;
-		msleep(120);
-	}
+	/*
+	 * Match the stock nq-nci power sequence: VEN low, VEN high, then
+	 * wait 50 ms before talking NCI to the controller.
+	 */
+	r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
+	if (r < 0)
+		return r;
+	info->mode = NXP_NCI_MODE_COLD;
+	msleep(20);
+
+	r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_NCI);
+	if (r < 0)
+		return r;
+	info->mode = NXP_NCI_MODE_NCI;
+	msleep(50);
 
 	/* Bring the controller up in NCI mode first; the IRQ thread drops the
 	 * responses because the NFC device is down during fw download.
