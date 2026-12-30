@@ -17,7 +17,7 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
 | CPU / SM8750 | 工作 | 6× Cortex/Oryon little + 2× prime；cpufreq/schedutil；EAS + energy model + uclamp |
 | 显示 BOE AA590 | 工作 | 1264×2780，120/90/60 Hz，DSC 1.2，ESD 轮询与恢复，HDR EDID |
 | 面板 HBM / LHBM | 工作 | 全局 HBM + 屏下指纹局部 HBM（`local_hbm`） |
-| 息屏显示 AOD | 工作 | 原厂 LP1/NOLP 命令；`ambient` 开关；环境光自适应；90 秒后最低亮度；15 分钟后全黑 |
+| 息屏显示 AOD | 工作 | 原厂 LP1/NOLP 命令；`ambient` 开关；环境光自适应；60 秒后最低亮度；5 分钟后全黑 |
 | 触控 Synaptics S3910 | 工作 | SPI4，GENI SPI 内置 |
 | USB | 工作 | ConfigFS gadget：RNDIS + ACM；`hummer-serial-shell.service` 保留 |
 | UFS 存储 | 工作 | GPT 按 PARTNAME 访问 |
@@ -59,7 +59,7 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
   - 息屏显示 LP1/NOLP 状态机
   - `ambient_brightness` 动态即时更新
   - 环境光 lux → LP1 亮度映射
-  - AOD 三阶段：自适应 → 90 秒最低可见亮度 `0x0a81` → 900 秒全黑
+  - AOD 三阶段：自适应 → 60 秒最低可见亮度 `0x0a81` → 300 秒全黑
 - 相机：IMX906 / IMX355 / OV02B10 / IMX471 驱动与 media 拓扑，高像素模式、四摄切换
 - 音频：WCD9395 UCM、SIA91xx 功放、通话与录音路径
 - 网络：ath12k Wi-Fi、qca 蓝牙、rmnet/IPA、WireGuard、BBR、VSOCKETS、nftables
@@ -95,9 +95,9 @@ AA590 驱动实现原厂 LP1 / NOLP 命令和 AOD 状态机：
 ```text
 进入 AOD
   phase 1: 环境光自适应亮度（0x0a81 .. 0x0dbb）
-  超过 ambient_dim_sec（默认 90 秒）
+  超过 ambient_dim_sec（默认 60 秒）
   phase 2: 降到原厂最低可见 AOD 亮度 0x0a81
-  超过 ambient_off_sec（默认 900 秒）
+  超过 ambient_off_sec（默认 300 秒）
   phase 3: 退出 LP1 并关闭显示，保持锁屏全黑
 ```
 

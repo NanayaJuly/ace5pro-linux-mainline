@@ -123,11 +123,11 @@ module_param_cb(ambient_lux, &panel_hummer_aa590_ambient_lux_ops,
 		&ambient_lux, 0644);
 MODULE_PARM_DESC(ambient_lux, "Ambient light in lux used to adapt LP1 brightness in AOD phase 1");
 
-static uint ambient_dim_sec = 90;
+static uint ambient_dim_sec = 60;
 module_param(ambient_dim_sec, uint, 0644);
 MODULE_PARM_DESC(ambient_dim_sec, "Seconds in AOD before dimming to the stock low code (0 disables)");
 
-static uint ambient_off_sec = 900;
+static uint ambient_off_sec = 300;
 module_param(ambient_off_sec, uint, 0644);
 MODULE_PARM_DESC(ambient_off_sec, "Seconds in AOD before turning the panel black (0 disables)");
 
