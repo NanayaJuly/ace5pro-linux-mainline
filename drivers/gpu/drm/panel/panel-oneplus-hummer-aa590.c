@@ -43,7 +43,6 @@ struct panel_hummer_aa590 {
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
 	struct regulator_bulk_data supplies[3];
-	struct regulator *ibb;
 	struct gpio_desc *reset_gpio;
 	struct drm_connector *connector;
 	struct panel_hummer_aa590_fp *fp;
@@ -68,8 +67,6 @@ struct panel_hummer_aa590 {
 	bool enabled;
 	bool idle;
 	bool retained;
-	ktime_t aod_enter_time;
-	ktime_t aod_off_time;
 };
 
 /* Stock oplus,pwm-switch-mode0-states-info = <2 1162 1>. */
@@ -105,17 +102,6 @@ MODULE_PARM_DESC(ambient_settle_ms, "Wait after entering LP1 idle mode");
 static uint ambient_exit_ms = 50;
 module_param(ambient_exit_ms, uint, 0644);
 MODULE_PARM_DESC(ambient_exit_ms, "Wait after exiting LP1 idle mode");
-
-static bool ambient_ultra_low_power;
-module_param(ambient_ultra_low_power, bool, 0644);
-MODULE_PARM_DESC(ambient_ultra_low_power, "Use stock ultra-low-power AOD mode around LP1");
-
-static bool ambient_onepulse;
-module_param(ambient_onepulse, bool, 0644);
-MODULE_PARM_DESC(ambient_onepulse, "Use stock aod-off-compensation-onepulse on AOD exit");
-
-/* Stock PWM-compatible delay after an AOD off (at least one frame). */
-#define AA590_AOD_OFF_PWM_MS	18
 
 /* The one panel, for the ambient parameter. */
 static struct panel_hummer_aa590 *panel_hummer_aa590_ctx;
@@ -1476,21 +1462,16 @@ static int panel_hummer_aa590_on(struct panel_hummer_aa590 *ctx)
 
 static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl);
 
-static void panel_hummer_aa590_ibb_mode(struct panel_hummer_aa590 *ctx, bool high);
-static void panel_hummer_aa590_ultra_low_power(struct panel_hummer_aa590 *ctx,
-					       bool on);
-
 /*
  * Stock LP1 sequence: program the AOD low-power register set, enter DCS idle
  * mode (0x39), then write the 32-bit AOD brightness (0x0dbb = AOD high mode).
- * Stock LP1 command state is dsi_hs_sync1_mode.
+ * Keep the host link in LP mode as the stock LP1 command state is LP11.
  */
 static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	panel_hummer_aa590_ibb_mode(ctx, false);
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x08, 0x00);
@@ -1520,174 +1501,16 @@ static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00,
 					 level >> 8, level & 0xff);
 	mipi_dsi_msleep(&dsi_ctx, ambient_settle_ms);
-	if (ambient_ultra_low_power)
-		panel_hummer_aa590_ultra_low_power(ctx, true);
-	ctx->aod_enter_time = ktime_get();
 
 	return dsi_ctx.accum_err;
-}
-
-/* Stock aod-off-compensation-command: restore AOD-off voltage/gamma in LP. */
-static int panel_hummer_aa590_aod_off_compensation(struct panel_hummer_aa590 *ctx)
-{
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81, 0x04);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x78);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x1f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x89,
-				     0x43, 0x00, 0x0b, 0xf0, 0xbb);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x82, 0x08, 0x08);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85,
-				     0x7f, 0x7f, 0x7f, 0x7f, 0x73);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4d, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x13);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcb, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x78);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x1f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x89,
-				     0x43, 0x00, 0x04, 0xf0, 0x55);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x82, 0x00, 0x80);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85,
-				     0x5f, 0x7f, 0x00, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x38, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4d, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x13);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8b, 0x78);
-	mipi_dsi_msleep(&dsi_ctx, 20);
-
-	return dsi_ctx.accum_err;
-}
-
-static unsigned int panel_hummer_aa590_aod_off_black_ms(struct panel_hummer_aa590 *ctx)
-{
-	switch (panel_hummer_aa590_get_refresh(ctx)) {
-	case PANEL_AA590_REFRESH_90:
-		return 45; /* ofp-aod-off-black-frame-total-time */
-	case PANEL_AA590_REFRESH_60:
-		return 59;
-	default:
-		return 42;
-	}
-}
-
-static int panel_hummer_aa590_aod_off_onepulse(struct panel_hummer_aa590 *ctx)
-{
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81, 0x04);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x78);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x0c, 0x0c);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x1f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x89,
-				     0x43, 0x00, 0x0b, 0xf0, 0xbb);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x82, 0x08, 0x08);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85,
-				     0x7f, 0x7f, 0x7f, 0x7f, 0x73);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4d, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x13);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcb, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x78);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x1f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x89,
-				     0x43, 0x00, 0x04, 0xf0, 0x55);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x82, 0x00, 0x80);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85,
-				     0x5f, 0x7f, 0x00, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x53);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x85, 0xcc, 0xe3);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x83,
-				     0x00, 0x00, 0x40, 0x04, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x07);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x0b);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x46);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa7, 0x3a);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x51);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xc2,
-				     0x46, 0x28, 0x28, 0x28, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x0c, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x38, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4d, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x13);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xcb, 0x01);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8b, 0x78);
-	mipi_dsi_msleep(&dsi_ctx, 20);
-	return dsi_ctx.accum_err;
-}
-
-static void panel_hummer_aa590_ultra_low_power(struct panel_hummer_aa590 *ctx,
-					       bool on)
-{
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x2d);
-	if (on)
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x1d, 0x00);
-	else
-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8a, 0x00, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-}
-
-static void panel_hummer_aa590_ibb_mode(struct panel_hummer_aa590 *ctx, bool high)
-{
-	if (!ctx->ibb || IS_ERR(ctx->ibb))
-		return;
-	regulator_set_mode(ctx->ibb, high ? REGULATOR_MODE_NORMAL :
-					    REGULATOR_MODE_IDLE);
 }
 
 /* Stock NOLP sequence: leave DCS idle mode (0x38), then clear brightness. */
 static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	u64 elapsed_ms = ctx->aod_enter_time ?
-		ktime_ms_delta(ktime_get(), ctx->aod_enter_time) : 0;
 
-	/*
-	 * Stock oplus_panel_set_nolp_pre keeps a minimum interval between
-	 * entering and leaving AOD before sending NOLP.
-	 */
-	if (elapsed_ms < ambient_exit_ms)
-		msleep(ambient_exit_ms - elapsed_ms);
-
-	if (ambient_ultra_low_power)
-		panel_hummer_aa590_ultra_low_power(ctx, false);
-	panel_hummer_aa590_ibb_mode(ctx, true);
-	/* Stock NOLP command state is dsi_hs_sync1_mode. */
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
@@ -1696,28 +1519,8 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51,
 				     0x00, 0x00, 0x00, 0x00);
 	mipi_dsi_msleep(&dsi_ctx, ambient_exit_ms);
-	if (dsi_ctx.accum_err)
-		return dsi_ctx.accum_err;
 
-	if (ambient_onepulse)
-		panel_hummer_aa590_aod_off_onepulse(ctx);
-	else
-		panel_hummer_aa590_aod_off_compensation(ctx);
-
-	/* Stock OFP black-frame hold before display on / backlight recovery. */
-	msleep(panel_hummer_aa590_aod_off_black_ms(ctx));
-	/* Stock PWM-compatible AOD-off delay since the previous AOD off. */
-	if (ctx->aod_off_time) {
-		u64 since = ktime_ms_delta(ktime_get(), ctx->aod_off_time);
-		if (since < AA590_AOD_OFF_PWM_MS)
-			msleep(AA590_AOD_OFF_PWM_MS - since);
-	}
-	ctx->aod_off_time = ktime_get();
-	ctx->aod_enter_time = 0;
-	/* Compensation rewrites PWM registers: resync on the next brightness set. */
-	ctx->pwm_first = true;
-
-	return 0;
+	return dsi_ctx.accum_err;
 }
 
 static int panel_hummer_aa590_set_ambient(const char *val,
@@ -1988,8 +1791,7 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 	ctx->enabled = false;
 	panel->followers_suppressed = false;
 	if (READ_ONCE(ambient)) {
-		u16 level = clamp_t(unsigned int, ambient_brightness,
-				    0x0a81, 0x0dbb);
+		u16 level = min_t(uint, ambient_brightness, 0x0fff);
 
 		ret = panel_hummer_aa590_idle_on(ctx, level);
 		if (!ret) {
@@ -2776,13 +2578,6 @@ static int panel_hummer_aa590_probe(struct mipi_dsi_device *dsi)
 				      ctx->supplies);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "Failed to get regulators\n");
-
-	ctx->ibb = devm_regulator_get_optional(dev, "ibb");
-	if (IS_ERR(ctx->ibb)) {
-		if (PTR_ERR(ctx->ibb) == -EPROBE_DEFER)
-			return -EPROBE_DEFER;
-		ctx->ibb = NULL;
-	}
 
 	ctx->dsi = dsi;
 	mipi_dsi_set_drvdata(dsi, ctx);
