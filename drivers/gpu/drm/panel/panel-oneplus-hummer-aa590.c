@@ -1480,22 +1480,6 @@ static void panel_hummer_aa590_ibb_mode(struct panel_hummer_aa590 *ctx, bool hig
 static void panel_hummer_aa590_ultra_low_power(struct panel_hummer_aa590 *ctx,
 					       bool on);
 
-/* Stock change-voltage-before-bl-0-command: Vinit2/ELVSS before backlight 0. */
-static int panel_hummer_aa590_voltage_before_bl0(struct panel_hummer_aa590 *ctx)
-{
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-
-	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x1f);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x4e);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x8c, 0x10);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x95,
-				     0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0x30);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	return dsi_ctx.accum_err;
-}
-
 /*
  * Stock LP1 sequence: program the AOD low-power register set, enter DCS idle
  * mode (0x39), then write the 32-bit AOD brightness (0x0dbb = AOD high mode).
@@ -1506,7 +1490,6 @@ static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
 	panel_hummer_aa590_ibb_mode(ctx, false);
-	panel_hummer_aa590_voltage_before_bl0(ctx);
 	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
