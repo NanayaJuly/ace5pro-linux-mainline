@@ -1,4 +1,4 @@
-# Build the OnePlus Ace 5 Pro (hummer) kernel of linux-perpetua and
+# Build the OnePlus Ace 5 Pro (hummer) mainline kernel and
 # publish the release folder that phonewave's devices/hummer/boot/build-boot.sh
 # consumes: artifacts/{Image,hummer.dtb,kernel.config,System.map},
 # modules-root/lib/modules/<release>/, manifest.json, and tail.erofs (the
@@ -178,7 +178,7 @@ jobs:
         if: ${{ !inputs.check-dts }}
         uses: actions/upload-artifact@v4
         with:
-          name: linux-perpetua-hummer-${{ github.sha }}
+          name: hummer-mainline-${{ github.sha }}
           path: release/
           if-no-files-found: error
 
