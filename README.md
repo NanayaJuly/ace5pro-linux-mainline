@@ -57,6 +57,7 @@ OnePlus Ace 5 Pro（`hummer`，PKR110，SM8750）在纯 Linux mainline 上运行
   - 全局 HBM、屏下指纹局部 HBM、局部 alpha 调光
   - ESD 检查与自动恢复
   - 息屏显示 LP1/NOLP 状态机（固定亮度 `0x0dbb`）
+  - 退出 AOD 时重新发送原厂正常亮屏初始化寄存器，修复反复进出 AOD 的累积偏色
 - 相机：IMX906 / IMX355 / OV02B10 / IMX471 驱动与 media 拓扑，高像素模式、四摄切换
 - 音频：WCD9395 UCM、SIA91xx 功放、通话与录音路径
 - 网络：ath12k Wi-Fi、qca 蓝牙、rmnet/IPA、WireGuard、BBR、VSOCKETS、nftables
