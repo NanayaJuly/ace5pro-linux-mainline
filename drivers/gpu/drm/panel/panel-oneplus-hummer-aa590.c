@@ -1602,12 +1602,16 @@ static void panel_hummer_aa590_aod_schedule(struct panel_hummer_aa590 *ctx)
 		schedule_delayed_work(&ctx->aod_work, delay);
 }
 
+/*
+ * The DSI host is powered down while Denial has the output DPMS-off, so
+ * brightness and phase changes only update cached state here. They are
+ * programmed during the next lit window (Denial's minute AOD redraw) or at
+ * the next blank, when the DSI host is active.
+ */
 static void panel_hummer_aa590_aod_work(struct work_struct *work)
 {
 	struct panel_hummer_aa590 *ctx = container_of(to_delayed_work(work),
 		struct panel_hummer_aa590, aod_work);
-	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
-	int ret = 0;
 
 	mutex_lock(&ctx->dsi_lock);
 	if (!READ_ONCE(ambient)) {
@@ -1619,48 +1623,23 @@ static void panel_hummer_aa590_aod_work(struct work_struct *work)
 
 	if (ctx->aod_phase == 1) {
 		ctx->aod_phase = 2;
-		ctx->aod_level = AA590_AOD_LOW;
-		if (ctx->idle) {
-			ret = panel_hummer_aa590_aod_set_level_locked(ctx,
-								      AA590_AOD_LOW);
-			if (!ret) {
-				WRITE_ONCE(ambient_phase, 2);
-				dev_info(&ctx->dsi->dev,
-					 "AOD dimmed to stock low code 0x%04x\n",
-					 AA590_AOD_LOW);
-			}
-		}
-		/* Re-evaluate below: dim may have been skipped if disabled. */
-	} else if (ctx->aod_phase == 2) {
-		if (ctx->idle) {
-			ret = panel_hummer_aa590_idle_off(ctx);
-			if (!ret) {
-				ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-				mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-				ret = dsi_ctx.accum_err;
-			}
-			if (!ret) {
-				ctx->idle = false;
-				ctx->enabled = false;
-				ctx->retained = true;
-				ctx->aod_phase = 3;
-				WRITE_ONCE(ambient_phase, 3);
-				dev_info(&ctx->dsi->dev,
-					 "AOD timeout: panel black, staying locked\n");
-			}
-		}
-	}
-	if (ret)
-		dev_err(&ctx->dsi->dev, "AOD phase transition failed: %d\n", ret);
-	if (ctx->idle && READ_ONCE(ambient))
+		WRITE_ONCE(ambient_phase, 2);
+		dev_info(&ctx->dsi->dev,
+			 "AOD phase 2: minimum brightness 0x%04x queued\n",
+			 AA590_AOD_LOW);
 		panel_hummer_aa590_aod_schedule(ctx);
+	} else if (ctx->aod_phase == 2) {
+		ctx->aod_phase = 3;
+		WRITE_ONCE(ambient_phase, 3);
+		dev_info(&ctx->dsi->dev,
+			 "AOD phase 3: black queued for the next wake\n");
+	}
 	mutex_unlock(&ctx->dsi_lock);
 }
 
 static int panel_hummer_aa590_set_ambient_brightness(const char *val,
 						     const struct kernel_param *kp)
 {
-	struct panel_hummer_aa590 *ctx = READ_ONCE(panel_hummer_aa590_ctx);
 	unsigned int level;
 	int ret;
 
@@ -1671,23 +1650,12 @@ static int panel_hummer_aa590_set_ambient_brightness(const char *val,
 		return -EINVAL;
 
 	WRITE_ONCE(ambient_brightness, level);
-	if (!ctx)
-		return 0;
-
-	ret = 0;
-	mutex_lock(&ctx->dsi_lock);
-	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient)) {
-		ctx->aod_level = level;
-		ret = panel_hummer_aa590_aod_set_level_locked(ctx, level);
-	}
-	mutex_unlock(&ctx->dsi_lock);
-	return ret;
+	return 0;
 }
 
 static int panel_hummer_aa590_set_ambient_lux(const char *val,
 					      const struct kernel_param *kp)
 {
-	struct panel_hummer_aa590 *ctx = READ_ONCE(panel_hummer_aa590_ctx);
 	unsigned int lux, level;
 	int ret;
 
@@ -1698,18 +1666,7 @@ static int panel_hummer_aa590_set_ambient_lux(const char *val,
 	level = panel_hummer_aa590_lux_to_level(lux);
 	WRITE_ONCE(ambient_lux, lux);
 	WRITE_ONCE(ambient_brightness, level);
-	if (!ctx)
-		return 0;
-
-	ret = 0;
-	mutex_lock(&ctx->dsi_lock);
-	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient) &&
-	    ctx->aod_level != level) {
-		ctx->aod_level = level;
-		ret = panel_hummer_aa590_aod_set_level_locked(ctx, level);
-	}
-	mutex_unlock(&ctx->dsi_lock);
-	return ret;
+	return 0;
 }
 
 static int panel_hummer_aa590_set_ambient(const char *val,
@@ -1941,18 +1898,36 @@ static int panel_hummer_aa590_enable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->dsi_lock);
 	if (ctx->retained) {
+		bool aod = READ_ONCE(ambient);
+
 		/*
-		 * Phase 3 is the timeout-black AOD: the minute clock redraw
-		 * still comes through enable(), but must leave the panel off.
+		 * Phase 3 is the timeout-black AOD: the next minute clock
+		 * redraw wakes the DSI host, and this is where NOLP + display
+		 * off are finally sent. Later redraws stay dark.
 		 */
-		if (ctx->aod_phase == 3 && READ_ONCE(ambient)) {
+		if (ctx->aod_phase == 3 && aod) {
+			if (ctx->idle) {
+				ret = panel_hummer_aa590_idle_off(ctx);
+				if (!ret) {
+					mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+					ret = dsi_ctx.accum_err;
+				}
+				if (!ret) {
+					ctx->idle = false;
+					dev_info(&ctx->dsi->dev,
+						 "AOD phase 3: panel black, staying locked\n");
+				} else {
+					dev_err(&ctx->dsi->dev,
+						"AOD phase 3 blank failed: %d\n", ret);
+				}
+			}
 			ctx->enabled = false;
 			panel->followers_suppressed = true;
 			mutex_unlock(&ctx->dsi_lock);
-			return 0;
+			return ret;
 		}
 		ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
-		if (ctx->idle && !READ_ONCE(ambient)) {
+		if (ctx->idle && !aod) {
 			ret = panel_hummer_aa590_idle_off(ctx);
 			if (!ret) {
 				ctx->idle = false;
@@ -1963,6 +1938,24 @@ static int panel_hummer_aa590_enable(struct drm_panel *panel)
 		if (!ret) {
 			mipi_dsi_dcs_set_display_on_multi(&dsi_ctx);
 			ret = dsi_ctx.accum_err;
+		}
+		if (!ret && aod && ctx->idle) {
+			unsigned int target = ctx->aod_phase == 2 ?
+				AA590_AOD_LOW :
+				clamp_t(unsigned int,
+					READ_ONCE(ambient_brightness),
+					AA590_AOD_LOW, AA590_AOD_HIGH);
+
+			if (ctx->aod_level != target) {
+				int lvl_ret = panel_hummer_aa590_aod_set_level_locked(ctx,
+										     target);
+				if (!lvl_ret)
+					ctx->aod_level = target;
+				else
+					dev_err(&ctx->dsi->dev,
+						"AOD brightness update failed: %d\n",
+						lvl_ret);
+			}
 		}
 		if (!ret) {
 			ctx->retained = false;
@@ -1998,15 +1991,28 @@ static int panel_hummer_aa590_disable(struct drm_panel *panel)
 	ctx->enabled = false;
 	panel->followers_suppressed = false;
 	if (READ_ONCE(ambient)) {
+		struct mipi_dsi_multi_context off_ctx = { .dsi = ctx->dsi };
 		u16 level;
 
 		if (ctx->aod_phase == 3) {
-			/* Already black after T2; keep it black until wake. */
-			ctx->idle = false;
+			/* Apply the queued black once; later redraws stay dark. */
+			ret = 0;
+			if (ctx->idle) {
+				ret = panel_hummer_aa590_idle_off(ctx);
+				if (!ret) {
+					mipi_dsi_dcs_set_display_off_multi(&off_ctx);
+					ret = off_ctx.accum_err;
+				}
+				if (!ret) {
+					ctx->idle = false;
+					dev_info(&ctx->dsi->dev,
+						 "AOD phase 3: panel black, staying locked\n");
+				}
+			}
 			ctx->retained = true;
 			ctx->panel_on = true;
 			mutex_unlock(&ctx->dsi_lock);
-			return 0;
+			return ret;
 		}
 		if (ctx->aod_phase == 2)
 			level = AA590_AOD_LOW;
