@@ -1519,7 +1519,8 @@ static int panel_hummer_aa590_idle_on(struct panel_hummer_aa590 *ctx, u16 level)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	/* Stock LP1 command state is dsi_hs_sync1_mode. */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0x08, 0x00);
@@ -1558,7 +1559,8 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	/* Stock NOLP command state is dsi_hs_sync1_mode. */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x02);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x88, 0xc0, 0x00);
@@ -1576,7 +1578,8 @@ static int panel_hummer_aa590_aod_set_level_locked(struct panel_hummer_aa590 *ct
 {
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
 
-	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	/* AOD high/low and LP1/NOLP are HS sync commands in stock DT. */
+	ctx->dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
 	mipi_dsi_dcs_write_var_seq_multi(&dsi_ctx, 0x51, 0x00, 0x00,
 					 level >> 8, level & 0xff);
@@ -1700,7 +1703,8 @@ static int panel_hummer_aa590_set_ambient_lux(const char *val,
 
 	ret = 0;
 	mutex_lock(&ctx->dsi_lock);
-	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient)) {
+	if (ctx->aod_phase == 1 && ctx->idle && READ_ONCE(ambient) &&
+	    ctx->aod_level != level) {
 		ctx->aod_level = level;
 		ret = panel_hummer_aa590_aod_set_level_locked(ctx, level);
 	}
