@@ -122,6 +122,10 @@ static bool ambient_hs;
 module_param(ambient_hs, bool, 0644);
 MODULE_PARM_DESC(ambient_hs, "Send LP1/NOLP/AOD commands in HS sync mode instead of LPM");
 
+static bool ambient_restore_init = true;
+module_param(ambient_restore_init, bool, 0644);
+MODULE_PARM_DESC(ambient_restore_init, "Re-send the stock normal AA590 init registers after AOD exit");
+
 /* Stock PWM-compatible delay after an AOD off (at least one frame). */
 #define AA590_AOD_OFF_PWM_MS	18
 
@@ -1733,10 +1737,20 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	ctx->aod_off_time = ktime_get();
 	ctx->aod_enter_time = 0;
 	/*
-	 * Do not mark pwm_first here: the next normal backlight update must
-	 * send the stock L2/L3 PWM transition to restore the normal-display
-	 * PWM/gamma state that LP1 changed.
+	 * Restore every normal-display register LP1/NOLP may have changed.
+	 * This re-sends the stock normal init sequence (without reset/power
+	 * cycle); otherwise repeated AOD cycles accumulate color drift.
 	 */
+	if (ambient_restore_init) {
+		int restore_ret = panel_hummer_aa590_on(ctx);
+
+		if (restore_ret) {
+			dev_err(&ctx->dsi->dev,
+				"failed to restore normal panel init: %d\n",
+				restore_ret);
+			return restore_ret;
+		}
+	}
 
 	return 0;
 }
