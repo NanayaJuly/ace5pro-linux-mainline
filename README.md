@@ -200,9 +200,9 @@ ssh root@10.77.71.2 'systemctl reboot --force'
 
 ## 分支与同步
 
-- `hummer-mainline`：默认分支，hummer mainline 补丁栈当前线
+- `hummer-mainline`：默认分支，纯 mainline v7.4 + hummer 补丁栈当前线
 - `hummer`：与 `hummer-mainline` 同步，供私有/公共 CI 使用
-- `hummer-mainline-base`：从 `linux-perpetua` 提取的主线基础提交层
+- `hummer-mainline-base`：主线基础提交层
 - `master`：上游 mainline 镜像基线
 
 更新主线版本时：
