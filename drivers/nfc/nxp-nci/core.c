@@ -301,7 +301,13 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	 * SN220 does not advertise NFCEE interface lists for its HCI hosts
 	 * over NCI 2.0 discovery. Probe the usual HCI-access destination ids
 	 * so we can identify the HCI network endpoint for the HCI/APDU path.
+	 *
+	 * Wait for the remaining NFCEE_DISCOVER_NTF packets first. They call
+	 * nci_req_complete() for the discover request, which would otherwise
+	 * complete the following CORE_CONN_CREATE request prematurely with a
+	 * fake success status.
 	 */
+	msleep(100);
 	for (i = 0; i < ARRAY_SIZE(hci_probe_ids); i++) {
 		struct core_conn_create_dest_spec_params *dest_params;
 		struct dest_spec_params spec_params = {
