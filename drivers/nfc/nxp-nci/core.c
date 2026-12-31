@@ -760,11 +760,9 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 	}
 	r = nci_prop_cmd(ndev, 0x0c, sizeof(nxp_nci_rf_conf_last),
 			 nxp_nci_rf_conf_last);
-	if (r) {
-		nfc_err(&ndev->nfc_dev->dev,
-			"NXP RF config block 14 failed: %d\n", r);
-		goto error;
-	}
+	if (r)
+		nfc_info(&ndev->nfc_dev->dev,
+			 "NXP RF config block 14 response: %d (ignored)\n", r);
 
 	return 0;
 
