@@ -394,9 +394,32 @@ static const u8 nxp_nci_profile_extn[] = {
 	0x01, 0xa0, 0x44, 0x01, 0x00,
 };
 
+static int nxp_nci_prop_rsp(struct nci_dev *ndev, struct sk_buff *skb)
+{
+	u8 status = skb->len ? skb->data[0] : NCI_STATUS_FAILED;
+
+	pr_debug("NXP proprietary rsp status 0x%x\n", status);
+	nci_req_complete(ndev, status);
+	return 0;
+}
+
+static const struct nci_driver_ops nxp_nci_prop_ops[] = {
+	{
+		.opcode = nci_opcode_pack(NCI_GID_PROPRIETARY, 0x02),
+		.rsp = nxp_nci_prop_rsp,
+	},
+};
+
 static int nxp_nci_post_setup(struct nci_dev *ndev)
 {
 	int r;
+
+	/* Stock SN100x HAL sends NXP_ACT_PROP_EXTN (2F 02 00) before the
+	 * SN220 core configuration. Log failure but keep the NFC device usable
+	 * so a firmware that does not implement it still initializes. */
+	r = nci_prop_cmd(ndev, 0x02, 0, NULL);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "NXP ACT proprietary extension command: %d\n", r);
 
 	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
 			 sizeof(nxp_nci_core_conf), nxp_nci_core_conf);
@@ -475,6 +498,8 @@ static const struct nci_ops nxp_nci_ops = {
 	.enable_se = nxp_nci_enable_se,
 	.disable_se = nxp_nci_disable_se,
 	.se_io = nxp_nci_se_io,
+	.prop_ops = nxp_nci_prop_ops,
+	.n_prop_ops = ARRAY_SIZE(nxp_nci_prop_ops),
 	.core_ops = nxp_nci_core_ops,
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
 };
