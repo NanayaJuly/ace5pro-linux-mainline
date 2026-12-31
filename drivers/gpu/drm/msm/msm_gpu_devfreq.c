@@ -317,6 +317,14 @@ void msm_devfreq_init(struct msm_gpu *gpu)
 	priv->gpu_devfreq_config.upthreshold = 80;
 	priv->gpu_devfreq_config.downdifferential = 5;
 
+	/*
+	 * The stock msm-adreno-tz TZ algorithm does not lower the clock while
+	 * the GPU is completely idle (busy < MIN_BUSY). Stock KGSL handles
+	 * that with its idle timer; enable the mainline equivalent for this
+	 * GPU so an idle GPU drops back to the lowest OPP.
+	 */
+	priv->gpu_clamp_to_idle = true;
+
 	mutex_init(&df->lock);
 	df->suspended = true;
 
@@ -577,10 +585,18 @@ static void msm_devfreq_idle_work(struct kthread_work *work)
 
 	idle_freq = get_freq(gpu);
 
-	if (priv->gpu_clamp_to_idle)
+	if (priv->gpu_clamp_to_idle) {
 		msm_devfreq_target(&gpu->pdev->dev, &target_freq, 0);
-
-	df->idle_freq = idle_freq;
+		/*
+		 * Stock KGSL drops to its lowest power level when the GPU
+		 * stays idle. Keep the shadow frequency at that clamped OPP
+		 * too, so a later isolated submit does not restore a stale
+		 * high clock; the TZ DCVS algorithm steps up from there.
+		 */
+		df->idle_freq = df->devfreq->scaling_min_freq;
+	} else {
+		df->idle_freq = idle_freq;
+	}
 
 	mutex_unlock(&df->devfreq->lock);
 }
@@ -594,6 +610,10 @@ void msm_devfreq_idle(struct msm_gpu *gpu)
 
 	df->idle_time = ktime_get();
 
-	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(1),
+	/*
+	 * Like stock KGSL's GPU idle timer, wait long enough that a stream
+	 * of normal frames cancels it; only a real idle gap clamps the clock.
+	 */
+	msm_hrtimer_queue_work(&df->idle_work, ms_to_ktime(80),
 			       HRTIMER_MODE_REL);
 }
