@@ -247,6 +247,9 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	};
 	/* NCI CORE_RESET_CMD, reset type 0x80: enter firmware download mode. */
 	static const u8 reset[] = { 0x20, 0x00, 0x01, 0x80 };
+	/* Stock phDnldNfc sequence starts with F2 then F1. */
+	static const u8 cmd_f2[] = { 0x00, 0x04, 0xf2, 0x00, 0x00, 0x00, 0xf5, 0x33 };
+	static const u8 cmd_f1[] = { 0x00, 0x04, 0xf1, 0x00, 0x00, 0x00, 0x6e, 0xef };
 	struct sk_buff *rsp;
 	int r;
 
@@ -278,7 +281,8 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 		return r;
 	}
 	if (rsp) {
-		dev_info(info->pdev, "SN220 VEN_CFG rsp len %u\n", rsp->len);
+		dev_info(info->pdev, "SN220 VEN_CFG rsp %*ph\n",
+			 rsp->len, rsp->data);
 		kfree_skb(rsp);
 	}
 
@@ -288,8 +292,35 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 		return r;
 	}
 	if (rsp) {
-		dev_info(info->pdev, "SN220 download reset rsp len %u\n",
-			 rsp->len);
+		dev_info(info->pdev, "SN220 download reset rsp %*ph\n",
+			 rsp->len, rsp->data);
+		kfree_skb(rsp);
+	}
+
+	r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_FW);
+	if (r < 0)
+		return r;
+	info->mode = NXP_NCI_MODE_FW;
+
+	r = nxp_nci_fw_write_wait(info, cmd_f2, sizeof(cmd_f2), &rsp, 1000);
+	if (r < 0) {
+		dev_err(info->pdev, "SN220 F2 query failed: %d\n", r);
+		return r;
+	}
+	if (rsp) {
+		dev_info(info->pdev, "SN220 F2 rsp %*ph\n",
+			 rsp->len, rsp->data);
+		kfree_skb(rsp);
+	}
+
+	r = nxp_nci_fw_write_wait(info, cmd_f1, sizeof(cmd_f1), &rsp, 1000);
+	if (r < 0) {
+		dev_err(info->pdev, "SN220 F1 query failed: %d\n", r);
+		return r;
+	}
+	if (rsp) {
+		dev_info(info->pdev, "SN220 F1 rsp %*ph\n",
+			 rsp->len, rsp->data);
 		kfree_skb(rsp);
 	}
 
