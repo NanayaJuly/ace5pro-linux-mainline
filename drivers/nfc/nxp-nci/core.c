@@ -283,12 +283,43 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 
 static int nxp_nci_discover_se(struct nci_dev *ndev)
 {
+	static const u8 hci_probe_ids[] = { 0x01, 0x02, 0x80, 0xc0 };
+	size_t i;
+
 	/*
 	 * NFCEE_DISCOVER_NTF is handled in nxp_nci_nfcee_discover_ntf(),
 	 * which adds the elements as the notifications arrive. The core
 	 * may return from nci_nfcee_discover() on the first notification,
 	 * so this callback has nothing left to wait for.
+	 *
+	 * SN220 does not advertise NFCEE interface lists for its HCI hosts
+	 * over NCI 2.0 discovery. Probe the usual HCI-access destination ids
+	 * so we can identify the HCI network endpoint for the HCI/APDU path.
 	 */
+	for (i = 0; i < ARRAY_SIZE(hci_probe_ids); i++) {
+		struct core_conn_create_dest_spec_params *dest_params;
+		struct dest_spec_params spec_params = {
+			.id = hci_probe_ids[i],
+			.protocol = NCI_NFCEE_INTERFACE_HCI_ACCESS,
+		};
+		int r;
+
+		dest_params = kzalloc(sizeof(*dest_params) +
+				      sizeof(spec_params), GFP_KERNEL);
+		if (!dest_params)
+			return -ENOMEM;
+		dest_params->type = NCI_DESTINATION_SPECIFIC_PARAM_NFCEE_TYPE;
+		dest_params->length = sizeof(spec_params);
+		memcpy(dest_params->value, &spec_params, sizeof(spec_params));
+		r = nci_core_conn_create(ndev, NCI_DESTINATION_NFCEE, 1,
+					 sizeof(*dest_params) + sizeof(spec_params),
+					 dest_params);
+		kfree(dest_params);
+		nfc_info(&ndev->nfc_dev->dev,
+			 "HCI_ACCESS probe id 0x%02x: %d\n",
+			 hci_probe_ids[i], r);
+	}
+
 	return 0;
 }
 
