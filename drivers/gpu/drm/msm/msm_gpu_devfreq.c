@@ -503,14 +503,31 @@ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
  * window. Doubling it sent a 645 MHz Adreno to its 1150 MHz top whenever a
  * frame ran late, and a boost doubled an already boosted clock. A frame still
  * late one step up raises it again at its own deadline.
+ *
+ * However a late fence from a GPU whose last polling window was nearly idle
+ * was delayed by submission or CPU work, not by the GPU clock. Raising the
+ * clock for the ~120 Hz frames of a mostly static desktop walks the floor up
+ * to the top OPP at a few percent GPU busy and then drops it back when the
+ * frame stream pauses, every frame. Require real GPU work in the window.
  */
+#define MSM_DEVFREQ_BOOST_MIN_BUSY	20
+
 void msm_devfreq_boost_step(struct msm_gpu *gpu)
 {
 	struct msm_gpu_devfreq *df = &gpu->devfreq;
 	struct dev_pm_opp *opp;
 	unsigned long now, freq;
+	bool busy;
 
 	if (!has_devfreq(gpu))
+		return;
+
+	mutex_lock(&df->lock);
+	busy = !df->suspended && df->window_total &&
+	       (u64)df->window_busy * 100 >=
+	       (u64)df->window_total * MSM_DEVFREQ_BOOST_MIN_BUSY;
+	mutex_unlock(&df->lock);
+	if (!busy)
 		return;
 
 	now = get_freq(gpu);
