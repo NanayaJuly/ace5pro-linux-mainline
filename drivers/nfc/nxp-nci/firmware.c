@@ -214,8 +214,6 @@ static int nxp_nci_fw_write_raw(struct nxp_nci_info *info, const u8 *data,
 
 static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 {
-	static const u8 core_reset[] = { 0x20, 0x00, 0x01, 0x00 };
-	static const u8 core_init[] = { 0x20, 0x01, 0x02, 0x00, 0x00 };
 	/* NXP CORE_SET_CONFIG A0 07 = 0: VEN_CFG low before download reset. */
 	static const u8 ven_cfg_low[] = {
 		0x20, 0x02, 0x05, 0x01, 0xa0, 0x07, 0x01, 0x00
@@ -240,19 +238,12 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	info->mode = NXP_NCI_MODE_NCI;
 	msleep(50);
 
-	/* Bring the controller up in NCI mode first; the IRQ thread drops the
-	 * responses because the NFC device is down during fw download.
+	/*
+	 * Stock SN220 HAL (NFCC_DWNLD_WITH_NCI_CMD) does not reset/init the
+	 * NCI core again here: it only clears VEN_CFG via CORE_SET_CONFIG and
+	 * then sends CORE_RESET with reset type 0x80.  The IRQ thread consumes
+	 * the two NCI responses while the NFC device is down during download.
 	 */
-	r = nxp_nci_fw_write_raw(info, core_reset, sizeof(core_reset));
-	if (r < 0)
-		return r;
-	msleep(250);
-
-	r = nxp_nci_fw_write_raw(info, core_init, sizeof(core_init));
-	if (r < 0)
-		return r;
-	msleep(120);
-
 	r = nxp_nci_fw_write_raw(info, ven_cfg_low, sizeof(ven_cfg_low));
 	if (r < 0)
 		return r;
