@@ -256,6 +256,13 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		goto exit_irq_handled;
 	}
 
+	if (info->dl_rsp_wait) {
+		info->dl_rsp_skb = skb;
+		info->dl_rsp_wait = false;
+		complete(&info->dl_rsp_done);
+		goto exit_irq_handled;
+	}
+
 	switch (info->mode) {
 	case NXP_NCI_MODE_NCI:
 		nci_recv_frame(phy->ndev, skb);

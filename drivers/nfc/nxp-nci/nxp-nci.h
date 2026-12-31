@@ -63,6 +63,11 @@ struct nxp_nci_info {
 
 	struct nxp_nci_fw_info fw_info;
 
+	/* One-shot raw NCI response capture while entering download mode. */
+	struct sk_buff *dl_rsp_skb;
+	struct completion dl_rsp_done;
+	bool dl_rsp_wait;
+
 	/* NXP NFCEE IDs: eSE is 0x01, UICC is 0x02 (SN220 platform). */
 	u8 se_present;
 	u8 se_mode_status;

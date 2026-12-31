@@ -212,16 +212,42 @@ static int nxp_nci_fw_write_raw(struct nxp_nci_info *info, const u8 *data,
 	return r;
 }
 
+static int nxp_nci_fw_write_wait(struct nxp_nci_info *info, const u8 *data,
+				 size_t len, struct sk_buff **rsp,
+				 unsigned int timeout_ms)
+{
+	int r;
+
+	reinit_completion(&info->dl_rsp_done);
+	info->dl_rsp_skb = NULL;
+	info->dl_rsp_wait = true;
+
+	r = nxp_nci_fw_write_raw(info, data, len);
+	if (r < 0) {
+		info->dl_rsp_wait = false;
+		return r;
+	}
+
+	if (!wait_for_completion_timeout(&info->dl_rsp_done,
+					 msecs_to_jiffies(timeout_ms))) {
+		info->dl_rsp_wait = false;
+		return -ETIMEDOUT;
+	}
+
+	*rsp = info->dl_rsp_skb;
+	info->dl_rsp_skb = NULL;
+	return 0;
+}
+
 static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 {
-	static const u8 core_reset[] = { 0x20, 0x00, 0x01, 0x00 };
-	static const u8 core_init[] = { 0x20, 0x01, 0x02, 0x00, 0x00 };
 	/* NXP CORE_SET_CONFIG A0 07 = 0: VEN_CFG low before download reset. */
 	static const u8 ven_cfg_low[] = {
 		0x20, 0x02, 0x05, 0x01, 0xa0, 0x07, 0x01, 0x00
 	};
 	/* NCI CORE_RESET_CMD, reset type 0x80: enter firmware download mode. */
 	static const u8 reset[] = { 0x20, 0x00, 0x01, 0x80 };
+	struct sk_buff *rsp;
 	int r;
 
 	/*
@@ -240,29 +266,34 @@ static int nxp_nci_fw_enter_dl(struct nxp_nci_info *info)
 	info->mode = NXP_NCI_MODE_NCI;
 	msleep(50);
 
-	/* Bring the controller up in NCI mode first; the IRQ thread drops the
-	 * responses because the NFC device is down during fw download.
+	/*
+	 * Stock SN220 HAL (NFCC_DWNLD_WITH_NCI_CMD) does not reset/init the
+	 * NCI core again here: it sends VEN_CFG low and CORE_RESET type 0x80
+	 * through the normal NCI path and waits for each response.
 	 */
-	r = nxp_nci_fw_write_raw(info, core_reset, sizeof(core_reset));
-	if (r < 0)
+	r = nxp_nci_fw_write_wait(info, ven_cfg_low, sizeof(ven_cfg_low),
+				   &rsp, 1000);
+	if (r < 0) {
+		dev_err(info->pdev, "SN220 VEN_CFG low failed: %d\n", r);
 		return r;
-	msleep(250);
+	}
+	if (rsp) {
+		dev_info(info->pdev, "SN220 VEN_CFG rsp len %u\n", rsp->len);
+		kfree_skb(rsp);
+	}
 
-	r = nxp_nci_fw_write_raw(info, core_init, sizeof(core_init));
-	if (r < 0)
+	r = nxp_nci_fw_write_wait(info, reset, sizeof(reset), &rsp, 1000);
+	if (r < 0) {
+		dev_err(info->pdev, "SN220 download reset failed: %d\n", r);
 		return r;
-	msleep(120);
+	}
+	if (rsp) {
+		dev_info(info->pdev, "SN220 download reset rsp len %u\n",
+			 rsp->len);
+		kfree_skb(rsp);
+	}
 
-	r = nxp_nci_fw_write_raw(info, ven_cfg_low, sizeof(ven_cfg_low));
-	if (r < 0)
-		return r;
-	msleep(80);
-
-	r = nxp_nci_fw_write_raw(info, reset, sizeof(reset));
-	if (r < 0)
-		return r;
-
-	msleep(300);
+	msleep(10);
 	return 0;
 }
 

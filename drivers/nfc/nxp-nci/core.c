@@ -462,6 +462,7 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
 	info->max_payload = max_payload;
 	INIT_WORK(&info->fw_info.work, nxp_nci_fw_work);
 	init_completion(&info->fw_info.cmd_completion);
+	init_completion(&info->dl_rsp_done);
 	init_completion(&info->se_mode_set_done);
 	mutex_init(&info->info_lock);
 
