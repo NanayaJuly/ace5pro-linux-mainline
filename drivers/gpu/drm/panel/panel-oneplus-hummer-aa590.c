@@ -1475,9 +1475,11 @@ static int panel_hummer_aa590_on(struct panel_hummer_aa590 *ctx)
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x04);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81, 0x8a);
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xff, 0x5a, 0xa5, 0x00);
-	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x00);
-	mipi_dsi_msleep(&dsi_ctx, 20);
-
+	/*
+	 * Keep display off until DSC PPS and compression have been sent by
+	 * the caller; sending 0x29 here made the panel show an uninitialized
+	 * white frame during boot.
+	 */
 	panel_hummer_aa590_timing_switch(&dsi_ctx, refresh);
 	/* The stock driver sends no PWM command on power-on for mode 0. */
 	ctx->pwm_state = AA590_PWM_L2;
@@ -1487,6 +1489,7 @@ static int panel_hummer_aa590_on(struct panel_hummer_aa590 *ctx)
 }
 
 static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl);
+static void panel_hummer_aa590_fixup_dsc(struct drm_dsc_config *dsc);
 
 static void panel_hummer_aa590_ibb_mode(struct panel_hummer_aa590 *ctx, bool high);
 static void panel_hummer_aa590_ultra_low_power(struct panel_hummer_aa590 *ctx,
@@ -1742,6 +1745,7 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 	 * cycle); otherwise repeated AOD cycles accumulate color drift.
 	 */
 	if (ambient_restore_init) {
+		struct drm_dsc_picture_parameter_set pps;
 		int restore_ret = panel_hummer_aa590_on(ctx);
 
 		if (restore_ret) {
@@ -1750,6 +1754,18 @@ static int panel_hummer_aa590_idle_off(struct panel_hummer_aa590 *ctx)
 				restore_ret);
 			return restore_ret;
 		}
+		panel_hummer_aa590_fixup_dsc(&ctx->dsc);
+		drm_dsc_pps_payload_pack(&pps, &ctx->dsc);
+		restore_ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
+		if (!restore_ret)
+			restore_ret = mipi_dsi_compression_mode(ctx->dsi, true);
+		if (restore_ret) {
+			dev_err(&ctx->dsi->dev,
+				"failed to restore PPS/compression: %d\n",
+				restore_ret);
+			return restore_ret;
+		}
+		msleep(28);
 	}
 
 	return 0;
@@ -1898,6 +1914,8 @@ static void panel_hummer_aa590_esd_work(struct work_struct *work)
 				ret = mipi_dsi_picture_parameter_set(ctx->dsi, &pps);
 				if (!ret)
 					ret = mipi_dsi_compression_mode(ctx->dsi, true);
+				if (!ret)
+					ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
 				if (!ret) {
 					msleep(28);
 					ctx->esd_recoveries++;
@@ -1938,6 +1956,13 @@ static int panel_hummer_aa590_prepare(struct drm_panel *panel)
 		return ret;
 	}
 
+	/*
+	 * Best effort: blank the bootloader/splash display before reset so
+	 * taking the panel over cannot flash a white frame with backlight on.
+	 */
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mipi_dsi_dcs_set_display_off(ctx->dsi);
+
 	panel_hummer_aa590_reset(ctx);
 
 	ret = panel_hummer_aa590_on(ctx);
@@ -1961,6 +1986,13 @@ static int panel_hummer_aa590_prepare(struct drm_panel *panel)
 	ret = mipi_dsi_compression_mode(ctx->dsi, true);
 	if (ret < 0) {
 		dev_err(dev, "failed to enable compression mode: %d\n", ret);
+		return ret;
+	}
+
+	/* Only light the display after PPS and compression are configured. */
+	ret = mipi_dsi_dcs_set_display_on(ctx->dsi);
+	if (ret < 0) {
+		dev_err(dev, "failed to set display on: %d\n", ret);
 		return ret;
 	}
 
