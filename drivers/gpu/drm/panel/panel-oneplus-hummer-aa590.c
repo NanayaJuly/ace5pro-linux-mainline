@@ -2201,12 +2201,47 @@ static int panel_hummer_aa590_get_modes(struct drm_panel *panel,
 	return ARRAY_SIZE(panel_hummer_aa590_modes);
 }
 
+static int panel_hummer_aa590_set_refresh(struct drm_panel *panel,
+					  const struct drm_display_mode *mode)
+{
+	struct panel_hummer_aa590 *ctx = to_panel_hummer_aa590(panel);
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+	enum panel_aa590_refresh refresh;
+	bool found = false;
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < ARRAY_SIZE(panel_hummer_aa590_modes); i++) {
+		if (drm_mode_match(mode, &panel_hummer_aa590_modes[i],
+				   DRM_MODE_MATCH_TIMINGS | DRM_MODE_MATCH_CLOCK)) {
+			found = true;
+			break;
+		}
+	}
+	if (!found)
+		return -EINVAL;
+	refresh = (enum panel_aa590_refresh)i;
+
+	mutex_lock(&ctx->dsi_lock);
+	if (!ctx->panel_on || ctx->retained || ctx->idle) {
+		mutex_unlock(&ctx->dsi_lock);
+		return 0;
+	}
+	ctx->dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	panel_hummer_aa590_timing_switch(&dsi_ctx, refresh);
+	ret = dsi_ctx.accum_err;
+	mutex_unlock(&ctx->dsi_lock);
+
+	return ret;
+}
+
 static const struct drm_panel_funcs panel_hummer_aa590_panel_funcs = {
 	.prepare = panel_hummer_aa590_prepare,
 	.enable = panel_hummer_aa590_enable,
 	.disable = panel_hummer_aa590_disable,
 	.unprepare = panel_hummer_aa590_unprepare,
 	.get_modes = panel_hummer_aa590_get_modes,
+	.set_refresh = panel_hummer_aa590_set_refresh,
 };
 
 static int panel_hummer_aa590_bl_update_status(struct backlight_device *bl)
