@@ -183,12 +183,12 @@ static int msm_devfreq_simple_fallback(struct device *dev,
 	unsigned long long a, b;
 
 	if (!stat->total_time || !stat->current_frequency) {
-		*freq = DEVFREQ_MAX_FREQ;
+		*freq = df->devfreq->scaling_max_freq;
 		return msm_devfreq_target(dev, freq, flags);
 	}
 
 	if (stat->busy_time * 100 > stat->total_time * upthreshold) {
-		*freq = DEVFREQ_MAX_FREQ;
+		*freq = df->devfreq->scaling_max_freq;
 		return msm_devfreq_target(dev, freq, flags);
 	}
 
