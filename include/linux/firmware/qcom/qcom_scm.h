@@ -110,6 +110,11 @@ int qcom_scm_lmh_dcvsh(u32 payload_fn, u32 payload_reg, u32 payload_val,
 int qcom_scm_lmh_profile_change(u32 profile_id);
 bool qcom_scm_lmh_dcvsh_available(void);
 
+bool qcom_scm_dcvs_core_available(void);
+int qcom_scm_dcvs_reset(void);
+int qcom_scm_dcvs_init_v2(const u32 *pwrlevels, size_t size, int *version);
+int qcom_scm_dcvs_update_v2(int level, s64 total_time, s64 busy_time);
+
 /*
  * Request TZ to program set of access controlled registers necessary
  * irrespective of any features

@@ -193,6 +193,17 @@ struct msm_gpu_devfreq {
 
 	/** @polling_ms: the governor's sampling period, 0: default */
 	unsigned int polling_ms;
+
+	/* Downstream msm-adreno-tz / TrustZone DCVS state */
+	bool tz_tried;
+	bool tz_ready;
+	bool tz_is_64;
+	u32 tz_nlevels;
+	unsigned long tz_freqs[32];
+	s64 tz_total_time;
+	s64 tz_busy_time;
+	u32 tz_mod_percent;
+	bool tz_disable_busy_time_burst;
 };
 
 struct msm_gpu {
