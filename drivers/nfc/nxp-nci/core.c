@@ -220,14 +220,15 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 {
 	int r;
 
-	/* Stock SN100x HAL powers and links the NFCEE before enabling it. */
-	if (se_idx == NXP_NCI_NFCEE_ESE_ID)
-		nxp_nci_nfcee_power_link(ndev, se_idx,
-					 NXP_NCI_NFCEE_POWER_LINK_ON);
-
 	r = nxp_nci_mode_set(ndev, se_idx, NCI_NFCEE_ENABLE);
 	if (r)
 		return r;
+
+	/* Power/link the NFCEE once it is enabled, then create its logical
+	 * connection. */
+	if (se_idx == NXP_NCI_NFCEE_ESE_ID)
+		nxp_nci_nfcee_power_link(ndev, se_idx,
+					 NXP_NCI_NFCEE_POWER_LINK_ON);
 
 	return nxp_nci_se_conn(ndev, se_idx);
 }
