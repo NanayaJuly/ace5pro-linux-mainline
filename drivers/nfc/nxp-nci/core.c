@@ -421,13 +421,18 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 	nfc_info(&ndev->nfc_dev->dev,
 		 "NXP ACT proprietary extension command: %d\n", r);
 
-	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
-			 sizeof(nxp_nci_core_conf), nxp_nci_core_conf);
-	if (r)
-		goto error;
+	/* Stock SN100x order: vendor extension config / SE wired-mode config
+	 * before NXP_CORE_CONF. The latter sets parameter 0x85
+	 * (NFCC_CONFIG_CONTROL = 1), after which later config writes are
+	 * controlled by the NFCC; sending it first would drop the eSE/UICC
+	 * interface enable TLVs from NXP_CORE_CONF_EXTN. */
 	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
 			 sizeof(nxp_nci_core_conf_extn),
 			 nxp_nci_core_conf_extn);
+	if (r)
+		goto error;
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_core_conf), nxp_nci_core_conf);
 	if (r)
 		goto error;
 	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
