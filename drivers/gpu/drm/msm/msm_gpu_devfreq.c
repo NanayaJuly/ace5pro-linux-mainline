@@ -13,6 +13,9 @@
 #include <linux/math64.h>
 #include <linux/units.h>
 
+void devfreq_get_freq_range(struct devfreq *devfreq, unsigned long *min_freq,
+			    unsigned long *max_freq);
+
 /*
  * Power Management:
  */
@@ -23,6 +26,18 @@ static int msm_devfreq_target(struct device *dev, unsigned long *freq,
 	struct msm_gpu *gpu = dev_to_gpu(dev);
 	struct msm_gpu_devfreq *df = &gpu->devfreq;
 	struct dev_pm_opp *opp;
+
+	/*
+	 * The custom target callback overrides the governor's choice after
+	 * devfreq core has applied its limits, so enforce the devfreq/thermal
+	 * frequency range here again.
+	 */
+	if (df->devfreq) {
+		unsigned long min_freq, max_freq;
+
+		devfreq_get_freq_range(df->devfreq, &min_freq, &max_freq);
+		*freq = clamp(*freq, min_freq, max_freq);
+	}
 
 	/*
 	 * Note that devfreq_recommended_opp() can modify the freq
