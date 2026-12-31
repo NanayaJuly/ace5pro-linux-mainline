@@ -504,28 +504,38 @@ void msm_devfreq_boost(struct msm_gpu *gpu, unsigned factor)
  * frame ran late, and a boost doubled an already boosted clock. A frame still
  * late one step up raises it again at its own deadline.
  *
- * However a late fence from a GPU whose last polling window was nearly idle
- * was delayed by submission or CPU work, not by the GPU clock. Raising the
- * clock for the ~120 Hz frames of a mostly static desktop walks the floor up
- * to the top OPP at a few percent GPU busy and then drops it back when the
- * frame stream pauses, every frame. Require real GPU work in the window.
+ * However a late fence from a GPU whose last polling window was under the
+ * governor's keep band (upthreshold - downdifferential) was delayed by
+ * submission or CPU work, not by the GPU clock: the governor itself is
+ * already trying to lower the clock there, and raising the floor for ~120 Hz
+ * frames walks it up to the top OPP at a few percent GPU busy and drops it
+ * back whenever the frame stream pauses. Require the GPU to be in the keep
+ * band in the last full polling window before stepping the clock up.
  */
-#define MSM_DEVFREQ_BOOST_MIN_BUSY	20
 
 void msm_devfreq_boost_step(struct msm_gpu *gpu)
 {
 	struct msm_gpu_devfreq *df = &gpu->devfreq;
+	struct msm_drm_private *priv = gpu->dev->dev_private;
+	struct devfreq_simple_ondemand_data *tuning = &priv->gpu_devfreq_config;
 	struct dev_pm_opp *opp;
 	unsigned long now, freq;
+	u32 min_busy;
 	bool busy;
 
 	if (!has_devfreq(gpu))
 		return;
 
+	min_busy = tuning->upthreshold > tuning->downdifferential ?
+		   tuning->upthreshold - tuning->downdifferential :
+		   tuning->upthreshold;
+	if (min_busy > 100)
+		min_busy = 100;
+
 	mutex_lock(&df->lock);
 	busy = !df->suspended && df->window_total &&
 	       (u64)df->window_busy * 100 >=
-	       (u64)df->window_total * MSM_DEVFREQ_BOOST_MIN_BUSY;
+	       (u64)df->window_total * min_busy;
 	mutex_unlock(&df->lock);
 	if (!busy)
 		return;
