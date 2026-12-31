@@ -33,6 +33,8 @@
 
 #define NXP_NCI_NFCEE_ESE_ID	0xc0
 #define NXP_NCI_NFCEE_UICC_IDS	{ 0x02, 0x80, 0x81 }
+#define NCI_OP_NFCEE_POWER_LINK_CTRL_CMD nci_opcode_pack(NCI_GID_NFCEE_MGMT, 0x03)
+#define NXP_NCI_NFCEE_POWER_LINK_ON	0x03
 
 static int nxp_nci_open(struct nci_dev *ndev)
 {
@@ -178,6 +180,18 @@ static int nxp_nci_se_conn(struct nci_dev *ndev, u8 se_idx)
 	return conn_id;
 }
 
+static int nxp_nci_nfcee_power_link(struct nci_dev *ndev, u8 se_idx, u8 state)
+{
+	u8 payload[2] = { se_idx, state };
+	int r;
+
+	r = nci_core_cmd(ndev, NCI_OP_NFCEE_POWER_LINK_CTRL_CMD,
+			 sizeof(payload), payload);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "NFCEE 0x%x power/link state 0x%x: %d\n", se_idx, state, r);
+	return r;
+}
+
 static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
 {
 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
@@ -205,6 +219,11 @@ static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
 static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 {
 	int r;
+
+	/* Stock SN100x HAL powers and links the NFCEE before enabling it. */
+	if (se_idx == NXP_NCI_NFCEE_ESE_ID)
+		nxp_nci_nfcee_power_link(ndev, se_idx,
+					 NXP_NCI_NFCEE_POWER_LINK_ON);
 
 	r = nxp_nci_mode_set(ndev, se_idx, NCI_NFCEE_ENABLE);
 	if (r)
@@ -411,6 +430,16 @@ static int nxp_nci_nfcee_mode_set_ntf(struct nci_dev *ndev,
 	return 0;
 }
 
+static int nxp_nci_nfcee_power_link_rsp(struct nci_dev *ndev,
+					struct sk_buff *skb)
+{
+	u8 status = skb->len ? skb->data[0] : NCI_STATUS_FAILED;
+
+	pr_debug("NFCEE power/link rsp status 0x%x\n", status);
+	nci_req_complete(ndev, status);
+	return 0;
+}
+
 static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
 		.opcode = NXP_NCI_RF_PLL_UNLOCKED_NTF,
@@ -427,6 +456,10 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
 	{
 		.opcode = nci_opcode_pack(NCI_GID_NFCEE_MGMT, 0x01),
 		.ntf = nxp_nci_nfcee_mode_set_ntf,
+	},
+	{
+		.opcode = NCI_OP_NFCEE_POWER_LINK_CTRL_CMD,
+		.rsp = nxp_nci_nfcee_power_link_rsp,
 	},
 };
 
