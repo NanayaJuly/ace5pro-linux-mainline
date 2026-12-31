@@ -281,6 +281,12 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 	return r;
 }
 
+static const struct nci_hci_gate nxp_nci_hci_gates[] = {
+	{ NCI_HCI_ADMIN_GATE, NCI_HCI_ADMIN_PIPE, 0x00 },
+	{ NCI_HCI_LINK_MGMT_GATE, NCI_HCI_LINK_MGMT_PIPE, 0x00 },
+	{ NCI_HCI_IDENTITY_MGMT_GATE, NCI_HCI_INVALID_PIPE, 0x00 },
+};
+
 static int nxp_nci_discover_se(struct nci_dev *ndev)
 {
 	static const u8 hci_probe_ids[] = { 0x01, 0x02, 0x80, 0xc0 };
@@ -311,6 +317,8 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 		dest_params->type = NCI_DESTINATION_SPECIFIC_PARAM_NFCEE_TYPE;
 		dest_params->length = sizeof(spec_params);
 		memcpy(dest_params->value, &spec_params, sizeof(spec_params));
+		if (hci_probe_ids[i] == 0x01)
+			ndev->hci_dev->nfcee_id = hci_probe_ids[i];
 		r = nci_core_conn_create(ndev, NCI_DESTINATION_NFCEE, 1,
 					 sizeof(*dest_params) + sizeof(spec_params),
 					 dest_params);
@@ -318,6 +326,22 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 		nfc_info(&ndev->nfc_dev->dev,
 			 "HCI_ACCESS probe id 0x%02x: %d\n",
 			 hci_probe_ids[i], r);
+		if (r)
+			continue;
+
+		if (hci_probe_ids[i] != 0x01)
+			continue;
+
+		ndev->hci_dev->init_data.gate_count =
+			ARRAY_SIZE(nxp_nci_hci_gates);
+		memcpy(ndev->hci_dev->init_data.gates, nxp_nci_hci_gates,
+		       sizeof(nxp_nci_hci_gates));
+		strscpy(ndev->hci_dev->init_data.session_id, "HUMMER01",
+			sizeof(ndev->hci_dev->init_data.session_id));
+		r = nci_hci_dev_session_init(ndev);
+		nfc_info(&ndev->nfc_dev->dev,
+			 "HCI network session init: %d\n", r);
+		break;
 	}
 
 	return 0;
