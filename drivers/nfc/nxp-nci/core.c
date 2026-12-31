@@ -757,6 +757,17 @@ static const struct nxp_nci_blob nxp_nci_rf_confs[] = {
 
 static const u8 nxp_nci_rf_conf_last[] = { 0x05, 0x0f };
 
+/*
+ * Stock SN100x HAL resets the HCI network session identities after firmware
+ * download (phNxpNciHal_do_swp_session_reset). Send the same reset before
+ * NFCEE discovery so the eSE/UICC HCI hosts start from default session ids.
+ */
+static const u8 nxp_nci_swp_session_reset[] = {
+	0x02,
+	0xa0, 0xea, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xa0, 0x1e, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
+
 static int nxp_nci_prop_rsp(struct nci_dev *ndev, struct sk_buff *skb)
 {
 	u8 status = skb->len ? skb->data[0] : NCI_STATUS_FAILED;
@@ -825,6 +836,14 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 	if (r)
 		nfc_info(&ndev->nfc_dev->dev,
 			 "NXP RF config block 14 response: %d (ignored)\n", r);
+
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_swp_session_reset),
+			 nxp_nci_swp_session_reset);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "NXP SWP session identity reset: %d\n", r);
+	if (r)
+		goto error;
 
 	return 0;
 
