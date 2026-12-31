@@ -792,6 +792,14 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 {
 	int r;
 
+	/* Stock SN100x HAL resets the HCI network session identities right
+	 * after CORE_INIT and before applying the configuration blobs. */
+	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
+			 sizeof(nxp_nci_swp_session_reset),
+			 nxp_nci_swp_session_reset);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "NXP SWP session identity reset: %d\n", r);
+
 	/* Stock SN100x HAL sends NXP_ACT_PROP_EXTN (2F 02 00) before the
 	 * SN220 core configuration. Log failure but keep the NFC device usable
 	 * so a firmware that does not implement it still initializes. */
@@ -836,14 +844,6 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 	if (r)
 		nfc_info(&ndev->nfc_dev->dev,
 			 "NXP RF config block 14 response: %d (ignored)\n", r);
-
-	r = nci_core_cmd(ndev, NCI_OP_CORE_SET_CONFIG_CMD,
-			 sizeof(nxp_nci_swp_session_reset),
-			 nxp_nci_swp_session_reset);
-	nfc_info(&ndev->nfc_dev->dev,
-		 "NXP SWP session identity reset: %d\n", r);
-	if (r)
-		goto error;
 
 	return 0;
 
