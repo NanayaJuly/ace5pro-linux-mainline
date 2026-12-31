@@ -303,6 +303,9 @@ static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
 	if (skb->len < 3)
 		return 0;
 
+	print_hex_dump(KERN_INFO, "nxp nfcee discover ntf: ",
+		       DUMP_PREFIX_OFFSET, 16, 1, skb->data, skb->len, false);
+
 	nfcee_id = skb->data[0];
 	status = skb->data[1];
 	num_protocols = skb->data[2];
