@@ -671,6 +671,14 @@ static void nci_nfcee_discover_req(struct nci_dev *ndev, const void *opt)
 	struct nci_nfcee_discover_cmd cmd;
 	__u8 action = (unsigned long)opt;
 
+	/* NCI 2.0 removed the discovery-action parameter from
+	 * NFCEE_DISCOVER_CMD; stock NXP SN100x HAL sends a zero-length
+	 * payload for NCI 2.0 and the one-byte action only for NCI 1.x. */
+	if (ndev->nci_ver & NCI_VER_2_MASK) {
+		nci_send_cmd(ndev, NCI_OP_NFCEE_DISCOVER_CMD, 0, NULL);
+		return;
+	}
+
 	cmd.discovery_action = action;
 
 	nci_send_cmd(ndev, NCI_OP_NFCEE_DISCOVER_CMD, 1, &cmd);
