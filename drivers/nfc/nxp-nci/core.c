@@ -37,8 +37,10 @@
 #define NXP_NCI_NFCEE_POWER_LINK_ON	0x03
 /* SN220 eSE APDU pipe (created dynamically) and its ETSI HCI gate. */
 #define NXP_NCI_ESE_APDU_GATE	0x30
-#define NXP_NCI_ESE_EVT_TRANSACTION	0x12
+#define NXP_NCI_ESE_EVT_C_APDU		0x10
+#define NXP_NCI_ESE_EVT_R_APDU		0x10
 #define NXP_NCI_ESE_EVT_WTX		0x11
+#define NXP_NCI_ESE_EVT_ATR		0x12
 #define NXP_NCI_HCI_ADM_CREATE_PIPE	0x10
 #define NXP_NCI_HCI_IDENTITY_GATE	0x05
 #define NXP_NCI_HCI_HOST_LIST_INDEX	0x04
@@ -440,7 +442,7 @@ static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
 	}
 
 	/* The eSE sends its ATR as an event before any APDU transaction. */
-	if (event == NXP_NCI_ESE_EVT_TRANSACTION && !info->se_cb) {
+	if (event == NXP_NCI_ESE_EVT_ATR && !info->se_cb) {
 		kfree_skb(skb);
 		return;
 	}
@@ -451,7 +453,7 @@ static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
 	info->se_cb_context = NULL;
 	clear_bit_unlock(0, &info->se_busy);
 
-	if (event != NXP_NCI_ESE_EVT_TRANSACTION) {
+	if (event != NXP_NCI_ESE_EVT_R_APDU) {
 		nfc_err(&ndev->nfc_dev->dev,
 			"eSE APDU unexpected event 0x%02x\n", event);
 		if (cb)
@@ -487,7 +489,7 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 		info->se_cb = cb;
 		info->se_cb_context = cb_context;
 		r = nci_hci_send_event(ndev, NXP_NCI_ESE_APDU_GATE,
-				       NXP_NCI_ESE_EVT_TRANSACTION,
+				       NXP_NCI_ESE_EVT_C_APDU,
 				       apdu, apdu_length);
 		if (r < 0) {
 			info->se_cb = NULL;
