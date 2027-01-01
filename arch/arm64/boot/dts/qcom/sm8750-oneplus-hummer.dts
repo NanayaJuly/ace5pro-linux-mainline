@@ -1323,15 +1323,12 @@
 		};
 	};
 
-	/* OIS: Dongwoon DW9828/DW9784 at CCI0 master 1 slave 0x0e. */
-	ois@e {
-		compatible = "dongwoon,dw9784";
-		reg = <0x0e>;
-
-		power-domains = <&camcc CAM_CC_TITAN_TOP_GDSC>;
-		vio-supply = <&vreg_l5m_1p8>;
-		vdd-supply = <&vreg_l7m_2p8>;
-	};
+	/*
+	 * The main-camera OIS (DW9828) is not on CCI: the sensor DSP owns it
+	 * through its sns_ois_system service on its own I2C bus.  Do not add
+	 * a CCI client at 0x0e here; it only fails with -ENXIO and leaves
+	 * camcc sync_state() waiting on a device that will never probe.
+	 */
 
 	/* Autofocus: AK7316 (DW9827C-compatible), at CCI0 master 1 slave 0x18. */
 	cam_rear_vcm: actuator@c {
