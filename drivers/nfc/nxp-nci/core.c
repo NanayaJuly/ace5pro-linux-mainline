@@ -35,6 +35,11 @@
 #define NXP_NCI_NFCEE_UICC_IDS	{ 0x02, 0x80, 0x81 }
 #define NCI_OP_NFCEE_POWER_LINK_CTRL_CMD nci_opcode_pack(NCI_GID_NFCEE_MGMT, 0x03)
 #define NXP_NCI_NFCEE_POWER_LINK_ON	0x03
+/* SN220 static eSE APDU pipe and its ETSI HCI gate (stock libnfc config). */
+#define NXP_NCI_ESE_APDU_PIPE	0x19
+#define NXP_NCI_ESE_APDU_GATE	0x30
+#define NXP_NCI_ESE_EVT_TRANSACTION	0x12
+#define NXP_NCI_ESE_EVT_WTX		0x11
 
 static int nxp_nci_open(struct nci_dev *ndev)
 {
@@ -224,11 +229,15 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 	if (r)
 		return r;
 
-	/* Power/link the NFCEE once it is enabled, then create its logical
-	 * connection. */
-	if (se_idx == NXP_NCI_NFCEE_ESE_ID)
+	/* Power/link the NFCEE once it is enabled. The eSE is reached through
+	 * the static HCI APDU pipe, not an NCI logical connection. */
+	if (se_idx == NXP_NCI_NFCEE_ESE_ID) {
 		nxp_nci_nfcee_power_link(ndev, se_idx,
 					 NXP_NCI_NFCEE_POWER_LINK_ON);
+		if (!ndev->hci_dev->conn_info)
+			return -EPROTO;
+		return 0;
+	}
 
 	return nxp_nci_se_conn(ndev, se_idx);
 }
@@ -238,6 +247,45 @@ static int nxp_nci_disable_se(struct nci_dev *ndev, u32 se_idx)
 	return nxp_nci_mode_set(ndev, se_idx, NCI_NFCEE_DISABLE);
 }
 
+static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
+				       struct sk_buff *skb)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	se_io_cb_t cb;
+	void *cb_context;
+
+	if (pipe != NXP_NCI_ESE_APDU_PIPE) {
+		kfree_skb(skb);
+		return;
+	}
+
+	/* WTX asks for more time; the actual response follows on the pipe. */
+	if (event == NXP_NCI_ESE_EVT_WTX) {
+		nfc_info(&ndev->nfc_dev->dev, "eSE APDU WTX\n");
+		kfree_skb(skb);
+		return;
+	}
+
+	cb = info->se_cb;
+	cb_context = info->se_cb_context;
+	info->se_cb = NULL;
+	info->se_cb_context = NULL;
+	clear_bit_unlock(0, &info->se_busy);
+
+	if (event != NXP_NCI_ESE_EVT_TRANSACTION) {
+		nfc_err(&ndev->nfc_dev->dev,
+			"eSE APDU unexpected event 0x%02x\n", event);
+		if (cb)
+			cb(cb_context, NULL, 0, -EPROTO);
+		kfree_skb(skb);
+		return;
+	}
+
+	if (cb)
+		cb(cb_context, skb->data, skb->len, 0);
+	kfree_skb(skb);
+}
+
 static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 			 size_t apdu_length, se_io_cb_t cb, void *cb_context)
 {
@@ -245,6 +293,31 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 	struct nci_conn_info *conn_info;
 	struct sk_buff *skb;
 	int conn_id, r;
+
+	if (se_idx == NXP_NCI_NFCEE_ESE_ID) {
+		conn_info = ndev->hci_dev->conn_info;
+		if (!conn_info || conn_info->conn_id != NCI_STATIC_HCI_CONN_ID)
+			return -EPROTO;
+		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] !=
+		    NXP_NCI_ESE_APDU_PIPE)
+			return -EAGAIN;
+
+		if (test_and_set_bit_lock(0, &info->se_busy))
+			return -EBUSY;
+
+		info->se_cb = cb;
+		info->se_cb_context = cb_context;
+		r = nci_hci_send_event(ndev, NXP_NCI_ESE_APDU_GATE,
+				       NXP_NCI_ESE_EVT_TRANSACTION,
+				       apdu, apdu_length);
+		if (r < 0) {
+			info->se_cb = NULL;
+			info->se_cb_context = NULL;
+			clear_bit_unlock(0, &info->se_busy);
+			return r;
+		}
+		return 0;
+	}
 
 	conn_id = nxp_nci_se_conn(ndev, se_idx);
 	if (conn_id < 0)
@@ -320,6 +393,17 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 		sizeof(ndev->hci_dev->init_data.session_id));
 	r = nci_hci_dev_session_init(ndev);
 	nfc_info(&ndev->nfc_dev->dev, "HCI network session init: %d\n", r);
+	if (r)
+		return r;
+
+	/* Static eSE APDU pipe from the stock SN220 configuration. */
+	ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] =
+		NXP_NCI_ESE_APDU_PIPE;
+	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].gate =
+		NXP_NCI_ESE_APDU_GATE;
+	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].host = 0xc0;
+	r = nci_hci_open_pipe(ndev, NXP_NCI_ESE_APDU_PIPE);
+	nfc_info(&ndev->nfc_dev->dev, "eSE APDU pipe open: %d\n", r);
 
 	return 0;
 }
@@ -882,6 +966,7 @@ static const struct nci_ops nxp_nci_ops = {
 	.n_prop_ops = ARRAY_SIZE(nxp_nci_prop_ops),
 	.core_ops = nxp_nci_core_ops,
 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
+	.hci_event_received = nxp_nci_hci_event_received,
 };
 
 int nxp_nci_probe(void *phy_id, struct device *pdev,
