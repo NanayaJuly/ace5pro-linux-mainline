@@ -606,9 +606,13 @@ int nci_hci_set_param(struct nci_dev *ndev, u8 gate, u8 idx,
 	r = nci_request(ndev, nci_hci_send_data_req, &data,
 			msecs_to_jiffies(NCI_DATA_TIMEOUT));
 	if (r == NCI_STATUS_OK) {
+		u8 status;
+
 		message = (struct nci_hcp_message *)conn_info->rx_skb->data;
-		r = nci_hci_result_to_errno(
-			NCI_HCP_MSG_GET_CMD(message->header));
+		status = NCI_HCP_MSG_GET_CMD(message->header);
+		pr_debug("pipe %u set_param %u response 0x%02x\n",
+			 pipe, idx, status);
+		r = nci_hci_result_to_errno(status);
 		skb_pull(conn_info->rx_skb, NCI_HCI_HCP_MESSAGE_HEADER_LEN);
 	}
 

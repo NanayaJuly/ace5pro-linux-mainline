@@ -447,6 +447,20 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	if (r)
 		return r;
 
+	/* NXP HCI network setup: allow the eSE/UICC hosts and declare this
+	 * terminal as an ETSI 12 device host before creating pipes. */
+	{
+		static const u8 whitelist[] = { 0x02, 0x80, 0x81, 0xc0 };
+		static const u8 host_type[] = { 0x01, 0x00 };
+
+		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x03,
+				      whitelist, sizeof(whitelist));
+		nfc_info(&ndev->nfc_dev->dev, "HCI whitelist: %d\n", r);
+		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x06,
+				      host_type, sizeof(host_type));
+		nfc_info(&ndev->nfc_dev->dev, "HCI host type: %d\n", r);
+	}
+
 	return 0;
 }
 
