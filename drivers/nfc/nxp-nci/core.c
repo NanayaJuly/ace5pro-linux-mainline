@@ -357,7 +357,8 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 static const struct nci_hci_gate nxp_nci_hci_gates[] = {
 	{ NCI_HCI_ADMIN_GATE, NCI_HCI_ADMIN_PIPE, 0x00 },
 	{ NCI_HCI_LINK_MGMT_GATE, NCI_HCI_LINK_MGMT_PIPE, 0x00 },
-	{ NCI_HCI_IDENTITY_MGMT_GATE, NCI_HCI_INVALID_PIPE, 0x00 },
+	/* No dynamic identity-management pipe; the eSE uses its static APDU pipe. */
+	{ NCI_HCI_IDENTITY_MGMT_GATE, NCI_HCI_DO_NOT_OPEN_PIPE, 0x00 },
 };
 
 static int nxp_nci_discover_se(struct nci_dev *ndev)

@@ -772,6 +772,11 @@ int nci_hci_dev_session_init(struct nci_dev *ndev)
 			r = nci_hci_clear_all_pipes(ndev);
 			if (r < 0)
 				goto exit;
+		} else {
+			/* Only reset the local gate/pipe table; the firmware's
+			 * static pipes stay in place.
+			 */
+			nci_hci_reset_pipes(ndev->hci_dev);
 		}
 
 		r = nci_hci_dev_connect_gates(ndev,
