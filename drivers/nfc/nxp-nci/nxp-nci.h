@@ -75,6 +75,8 @@ struct nxp_nci_info {
 	se_io_cb_t se_cb;
 	void *se_cb_context;
 	unsigned long se_busy;
+	u8 get_cfg[64];
+	u8 get_cfg_len;
 };
 
 int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name);

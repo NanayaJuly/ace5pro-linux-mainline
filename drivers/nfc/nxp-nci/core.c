@@ -242,6 +242,50 @@ static int nxp_nci_query_hci_param(struct nci_dev *ndev, u8 gate, u8 idx,
 	return r;
 }
 
+static int nxp_nci_query_ese_pipe_status(struct nci_dev *ndev)
+{
+	static const u8 params[] = { 0x02, 0xa0, 0x23, 0xa0, 0x22 };
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	u8 num, pos;
+	int r;
+
+	info->get_cfg_len = 0;
+	r = nci_core_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD,
+			 sizeof(params), params);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "eSE pipe status query: %d len %u\n", r, info->get_cfg_len);
+	if (r || info->get_cfg_len < 2)
+		return 0;
+	if (info->get_cfg[0] != NCI_STATUS_OK)
+		return 0;
+	print_hex_dump(KERN_INFO, "ese pipe status: ", DUMP_PREFIX_OFFSET,
+		       16, 1, info->get_cfg, info->get_cfg_len, false);
+	num = info->get_cfg[1];
+	pos = 2;
+	while (num-- && pos + 2 < info->get_cfg_len) {
+		u8 id1 = info->get_cfg[pos];
+		u8 id2 = info->get_cfg[pos + 1];
+		u8 len = info->get_cfg[pos + 2];
+		u8 val = pos + 3 < info->get_cfg_len ?
+			info->get_cfg[pos + 3] : 0;
+
+		if (id1 == 0xa0 && id2 == 0x23 && len >= 1 && val == 1) {
+			/* Firmware already has the static eSE APDU pipe 0x19. */
+			ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] = 0x19;
+			ndev->hci_dev->pipes[0x19].gate = NXP_NCI_ESE_APDU_GATE;
+			ndev->hci_dev->pipes[0x19].host = NXP_NCI_NFCEE_ESE_ID;
+			nfc_info(&ndev->nfc_dev->dev,
+				 "eSE static APDU pipe 0x19 present\n");
+			return 1;
+		}
+		if (3 + len > info->get_cfg_len - pos)
+			break;
+		pos += 3 + len;
+	}
+
+	return 0;
+}
+
 static int nxp_nci_create_hci_pipe(struct nci_dev *ndev, u8 src_gate,
 				   u8 dest_host, u8 dest_gate)
 {
@@ -308,6 +352,8 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 		nxp_nci_query_hci_param(ndev, NCI_HCI_ADMIN_GATE,
 					NXP_NCI_HCI_HOST_TYPE_LIST_INDEX,
 					"host type list");
+		if (nxp_nci_query_ese_pipe_status(ndev))
+			return 0;
 		if (ndev->hci_dev->gate2pipe[NXP_NCI_HCI_IDENTITY_GATE] ==
 		    NCI_HCI_INVALID_PIPE) {
 			r = nxp_nci_create_hci_pipe(ndev,
@@ -1045,7 +1091,22 @@ static int nxp_nci_nfcee_power_link_rsp(struct nci_dev *ndev,
 	return 0;
 }
 
+static int nxp_nci_core_get_config_rsp(struct nci_dev *ndev,
+				       struct sk_buff *skb)
+{
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+
+	info->get_cfg_len = min_t(u8, skb->len, sizeof(info->get_cfg));
+	memcpy(info->get_cfg, skb->data, info->get_cfg_len);
+	nci_req_complete(ndev, skb->len ? skb->data[0] : NCI_STATUS_FAILED);
+	return 0;
+}
+
 static const struct nci_driver_ops nxp_nci_core_ops[] = {
+	{
+		.opcode = NCI_OP_CORE_GET_CONFIG_RSP,
+		.rsp = nxp_nci_core_get_config_rsp,
+	},
 	{
 		.opcode = NXP_NCI_RF_PLL_UNLOCKED_NTF,
 		.ntf = nxp_nci_rf_pll_unlocked_ntf,
