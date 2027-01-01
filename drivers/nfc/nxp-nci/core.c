@@ -289,8 +289,7 @@ static const struct nci_hci_gate nxp_nci_hci_gates[] = {
 
 static int nxp_nci_discover_se(struct nci_dev *ndev)
 {
-	static const u8 hci_probe_ids[] = { 0x01, 0x02, 0x80, 0xc0 };
-	size_t i;
+	int r;
 
 	/*
 	 * NFCEE_DISCOVER_NTF is handled in nxp_nci_nfcee_discover_ntf(),
@@ -298,57 +297,29 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	 * may return from nci_nfcee_discover() on the first notification,
 	 * so this callback has nothing left to wait for.
 	 *
-	 * SN220 does not advertise NFCEE interface lists for its HCI hosts
-	 * over NCI 2.0 discovery. Probe the usual HCI-access destination ids
-	 * so we can identify the HCI network endpoint for the HCI/APDU path.
-	 *
-	 * Wait for the remaining NFCEE_DISCOVER_NTF packets first. They call
+	 * Wait for the remaining NFCEE_DISCOVER_NTF packets first: they call
 	 * nci_req_complete() for the discover request, which would otherwise
-	 * complete the following CORE_CONN_CREATE request prematurely with a
-	 * fake success status.
+	 * complete the following HCI request prematurely.
+	 *
+	 * SN220 advertises NCI_FEAT_HCI_NETWORK and provides a static HCI
+	 * connection in CORE_INIT_RSP (connection ID 3, payload size and
+	 * credits). It rejects CORE_CONN_CREATE for its NFCEEs with
+	 * SYNTAX_ERROR, so use that static connection for the HCI network.
 	 */
 	msleep(100);
-	for (i = 0; i < ARRAY_SIZE(hci_probe_ids); i++) {
-		struct core_conn_create_dest_spec_params *dest_params;
-		struct dest_spec_params spec_params = {
-			.id = hci_probe_ids[i],
-			.protocol = NCI_NFCEE_INTERFACE_HCI_ACCESS,
-		};
-		int r;
-
-		dest_params = kzalloc(sizeof(*dest_params) +
-				      sizeof(spec_params), GFP_KERNEL);
-		if (!dest_params)
-			return -ENOMEM;
-		dest_params->type = NCI_DESTINATION_SPECIFIC_PARAM_NFCEE_TYPE;
-		dest_params->length = sizeof(spec_params);
-		memcpy(dest_params->value, &spec_params, sizeof(spec_params));
-		if (hci_probe_ids[i] == 0x01)
-			ndev->hci_dev->nfcee_id = hci_probe_ids[i];
-		r = nci_core_conn_create(ndev, NCI_DESTINATION_NFCEE, 1,
-					 sizeof(*dest_params) + sizeof(spec_params),
-					 dest_params);
-		kfree(dest_params);
-		nfc_info(&ndev->nfc_dev->dev,
-			 "HCI_ACCESS probe id 0x%02x: %d\n",
-			 hci_probe_ids[i], r);
-		if (r)
-			continue;
-
-		if (hci_probe_ids[i] != 0x01)
-			continue;
-
-		ndev->hci_dev->init_data.gate_count =
-			ARRAY_SIZE(nxp_nci_hci_gates);
-		memcpy(ndev->hci_dev->init_data.gates, nxp_nci_hci_gates,
-		       sizeof(nxp_nci_hci_gates));
-		strscpy(ndev->hci_dev->init_data.session_id, "HUMMER01",
-			sizeof(ndev->hci_dev->init_data.session_id));
-		r = nci_hci_dev_session_init(ndev);
-		nfc_info(&ndev->nfc_dev->dev,
-			 "HCI network session init: %d\n", r);
-		break;
+	if (!ndev->hci_dev->conn_info) {
+		nfc_err(&ndev->nfc_dev->dev,
+			"no static HCI connection in CORE_INIT_RSP\n");
+		return -EPROTO;
 	}
+
+	ndev->hci_dev->init_data.gate_count = ARRAY_SIZE(nxp_nci_hci_gates);
+	memcpy(ndev->hci_dev->init_data.gates, nxp_nci_hci_gates,
+	       sizeof(nxp_nci_hci_gates));
+	strscpy(ndev->hci_dev->init_data.session_id, "HUMMER01",
+		sizeof(ndev->hci_dev->init_data.session_id));
+	r = nci_hci_dev_session_init(ndev);
+	nfc_info(&ndev->nfc_dev->dev, "HCI network session init: %d\n", r);
 
 	return 0;
 }
