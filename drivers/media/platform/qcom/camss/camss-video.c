@@ -269,6 +269,8 @@ static void video_stop_started_subdevs(struct camss_video *video,
 			break;
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
+		if (!subdev->s_stream_enabled)
+			continue;
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			dev_err(video->camss->dev,
@@ -314,6 +316,17 @@ static int video_start_streaming(struct vb2_queue *q, unsigned int count)
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
 
+		/*
+		 * Several video nodes (e.g. image and embedded data) can share
+		 * one sensor pipeline. The V4L2 core warns when s_stream is
+		 * called with the state it already has; skip those duplicate
+		 * calls here.
+		 */
+		if (subdev->s_stream_enabled) {
+			started = entity;
+			continue;
+		}
+
 		ret = v4l2_subdev_call(subdev, video, s_stream, 1);
 		if (ret < 0 && ret != -ENOIOCTLCMD)
 			goto stop_subdevs;
@@ -355,6 +368,9 @@ static void video_stop_streaming(struct vb2_queue *q)
 
 		entity = pad->entity;
 		subdev = media_entity_to_v4l2_subdev(entity);
+
+		if (!subdev->s_stream_enabled)
+			continue;
 
 		ret = v4l2_subdev_call(subdev, video, s_stream, 0);
 
