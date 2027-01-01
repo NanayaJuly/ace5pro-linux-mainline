@@ -143,7 +143,7 @@
 /* NCI Static RF connection ID */
 #define NCI_STATIC_RF_CONN_ID					0x00
 /* NCI 2.0 static HCI network connection ID */
-#define NCI_STATIC_HCI_CONN_ID					0x03
+#define NCI_STATIC_HCI_CONN_ID					0x01
 
 /* NCI 2.0 NFCC feature bits */
 #define NCI_FEAT_HCI_NETWORK					0x00000008

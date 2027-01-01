@@ -375,7 +375,7 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	 * complete the following HCI request prematurely.
 	 *
 	 * SN220 advertises NCI_FEAT_HCI_NETWORK and provides a static HCI
-	 * connection in CORE_INIT_RSP (connection ID 3, payload size and
+	 * connection in CORE_INIT_RSP (connection ID 1, payload size and
 	 * credits). It rejects CORE_CONN_CREATE for its NFCEEs with
 	 * SYNTAX_ERROR, so use that static connection for the HCI network.
 	 */

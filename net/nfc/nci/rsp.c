@@ -180,8 +180,9 @@ static u8 nci_core_init_rsp_packet_v2(struct nci_dev *ndev,
 	/*
 	 * NCI 2.0 with the HCI network feature advertises a static HCI
 	 * connection in CORE_INIT_RSP: its payload size and initial credits.
-	 * No CORE_CONN_CREATE is sent for it; data packets use connection
-	 * ID 3 directly, as the NXP stack does.
+	 * No CORE_CONN_CREATE is sent for it; data packets use the static
+	 * connection ID 1 directly. SN220 answers on connection 1 and sends
+	 * its credit notifications for connection 1.
 	 */
 	if (ndev->nfcc_features & NCI_FEAT_HCI_NETWORK) {
 		if (nci_setup_static_hci_conn(ndev,
