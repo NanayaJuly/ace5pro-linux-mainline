@@ -35,11 +35,11 @@
 #define NXP_NCI_NFCEE_UICC_IDS	{ 0x02, 0x80, 0x81 }
 #define NCI_OP_NFCEE_POWER_LINK_CTRL_CMD nci_opcode_pack(NCI_GID_NFCEE_MGMT, 0x03)
 #define NXP_NCI_NFCEE_POWER_LINK_ON	0x03
-/* SN220 static eSE APDU pipe and its ETSI HCI gate (stock libnfc config). */
-#define NXP_NCI_ESE_APDU_PIPE	0x19
+/* SN220 eSE APDU pipe (created dynamically) and its ETSI HCI gate. */
 #define NXP_NCI_ESE_APDU_GATE	0x30
 #define NXP_NCI_ESE_EVT_TRANSACTION	0x12
 #define NXP_NCI_ESE_EVT_WTX		0x11
+#define NXP_NCI_HCI_ADM_CREATE_PIPE	0x10
 
 static int nxp_nci_open(struct nci_dev *ndev)
 {
@@ -223,9 +223,46 @@ static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
 
 static int nxp_nci_open_ese_apdu_pipe(struct nci_dev *ndev)
 {
+	struct {
+		u8 src_host;
+		u8 src_gate;
+		u8 dest_host;
+		u8 dest_gate;
+		u8 pipe;
+	} __packed *resp;
+	const u8 params[3] = {
+		NXP_NCI_ESE_APDU_GATE,
+		NXP_NCI_NFCEE_ESE_ID,
+		NXP_NCI_ESE_APDU_GATE,
+	};
 	struct sk_buff *skb = NULL;
+	u8 pipe;
 	int r;
 
+	if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
+	    NCI_HCI_INVALID_PIPE) {
+		r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
+				     NXP_NCI_HCI_ADM_CREATE_PIPE,
+				     params, sizeof(params), &skb);
+		nfc_info(&ndev->nfc_dev->dev,
+			 "eSE APDU pipe create: %d\n", r);
+		if (r || !skb || skb->len < sizeof(*resp)) {
+			kfree_skb(skb);
+			return r ? r : -EPROTO;
+		}
+		resp = (void *)skb->data;
+		pipe = resp->pipe;
+		kfree_skb(skb);
+		if (pipe >= NCI_HCI_MAX_PIPES)
+			return -EPROTO;
+		ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] = pipe;
+		ndev->hci_dev->pipes[pipe].gate = NXP_NCI_ESE_APDU_GATE;
+		ndev->hci_dev->pipes[pipe].host = NXP_NCI_NFCEE_ESE_ID;
+		nfc_info(&ndev->nfc_dev->dev,
+			 "eSE APDU pipe id: 0x%02x\n", pipe);
+	}
+
+	skb = NULL;
 	r = nci_hci_send_cmd(ndev, NXP_NCI_ESE_APDU_GATE,
 			     NCI_HCI_ANY_OPEN_PIPE, NULL, 0, &skb);
 	kfree_skb(skb);
@@ -267,7 +304,7 @@ static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
 	se_io_cb_t cb;
 	void *cb_context;
 
-	if (pipe != NXP_NCI_ESE_APDU_PIPE) {
+	if (pipe != ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE]) {
 		kfree_skb(skb);
 		return;
 	}
@@ -311,8 +348,8 @@ static int nxp_nci_se_io(struct nci_dev *ndev, u32 se_idx, u8 *apdu,
 		conn_info = ndev->hci_dev->conn_info;
 		if (!conn_info || conn_info->conn_id != NCI_STATIC_HCI_CONN_ID)
 			return -EPROTO;
-		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] !=
-		    NXP_NCI_ESE_APDU_PIPE)
+		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
+		    NCI_HCI_INVALID_PIPE)
 			return -EAGAIN;
 
 		if (test_and_set_bit_lock(0, &info->se_busy))
@@ -409,14 +446,6 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	nfc_info(&ndev->nfc_dev->dev, "HCI network session init: %d\n", r);
 	if (r)
 		return r;
-
-	/* Static eSE APDU pipe from the stock SN220 configuration. */
-	ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] =
-		NXP_NCI_ESE_APDU_PIPE;
-	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].gate =
-		NXP_NCI_ESE_APDU_GATE;
-	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].host = 0xc0;
-	nxp_nci_open_ese_apdu_pipe(ndev);
 
 	return 0;
 }
