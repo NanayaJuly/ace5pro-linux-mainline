@@ -244,9 +244,13 @@ int nci_hci_send_cmd(struct nci_dev *ndev, u8 gate, u8 cmd,
 	r = nci_request(ndev, nci_hci_send_data_req, &data,
 			msecs_to_jiffies(NCI_DATA_TIMEOUT));
 	if (r == NCI_STATUS_OK) {
+		u8 status;
+
 		message = (struct nci_hcp_message *)conn_info->rx_skb->data;
-		r = nci_hci_result_to_errno(
-			NCI_HCP_MSG_GET_CMD(message->header));
+		status = NCI_HCP_MSG_GET_CMD(message->header);
+		pr_debug("pipe %u cmd 0x%02x response 0x%02x len %u\n",
+			 pipe, cmd, status, conn_info->rx_skb->len);
+		r = nci_hci_result_to_errno(status);
 		skb_pull(conn_info->rx_skb, NCI_HCI_HCP_MESSAGE_HEADER_LEN);
 
 		if (!r && skb)

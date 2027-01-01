@@ -221,6 +221,18 @@ static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
 	return 0;
 }
 
+static int nxp_nci_open_ese_apdu_pipe(struct nci_dev *ndev)
+{
+	struct sk_buff *skb = NULL;
+	int r;
+
+	r = nci_hci_send_cmd(ndev, NXP_NCI_ESE_APDU_GATE,
+			     NCI_HCI_ANY_OPEN_PIPE, NULL, 0, &skb);
+	kfree_skb(skb);
+	nfc_info(&ndev->nfc_dev->dev, "eSE APDU pipe open: %d\n", r);
+	return r;
+}
+
 static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 {
 	int r;
@@ -236,6 +248,7 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 					 NXP_NCI_NFCEE_POWER_LINK_ON);
 		if (!ndev->hci_dev->conn_info)
 			return -EPROTO;
+		nxp_nci_open_ese_apdu_pipe(ndev);
 		return 0;
 	}
 
@@ -403,8 +416,7 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].gate =
 		NXP_NCI_ESE_APDU_GATE;
 	ndev->hci_dev->pipes[NXP_NCI_ESE_APDU_PIPE].host = 0xc0;
-	r = nci_hci_open_pipe(ndev, NXP_NCI_ESE_APDU_PIPE);
-	nfc_info(&ndev->nfc_dev->dev, "eSE APDU pipe open: %d\n", r);
+	nxp_nci_open_ese_apdu_pipe(ndev);
 
 	return 0;
 }
