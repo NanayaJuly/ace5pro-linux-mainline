@@ -390,10 +390,23 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 							"eSE gates");
 		}
 		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
-		    NCI_HCI_INVALID_PIPE)
-			nxp_nci_create_hci_pipe(ndev, NXP_NCI_ESE_APDU_GATE,
-					       NXP_NCI_NFCEE_ESE_ID,
-					       NXP_NCI_ESE_APDU_GATE);
+		    NCI_HCI_INVALID_PIPE) {
+			r = nxp_nci_create_hci_pipe(ndev,
+						   NXP_NCI_ESE_APDU_GATE,
+						   NXP_NCI_NFCEE_ESE_ID,
+						   NXP_NCI_ESE_APDU_GATE);
+			if (!r) {
+				/* eSE sends its ATR event; then the DH reads the
+				 * APDU gate parameters as the stock stack does. */
+				msleep(50);
+				nxp_nci_query_hci_param(ndev,
+							NXP_NCI_ESE_APDU_GATE,
+							0x01, "APDU size");
+				nxp_nci_query_hci_param(ndev,
+							NXP_NCI_ESE_APDU_GATE,
+							0x02, "APDU wait");
+			}
+		}
 		return 0;
 	}
 
@@ -417,9 +430,17 @@ static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
 		return;
 	}
 
+	nfc_info(&ndev->nfc_dev->dev, "eSE APDU event 0x%02x len %u\n",
+		 event, skb->len);
+
 	/* WTX asks for more time; the actual response follows on the pipe. */
 	if (event == NXP_NCI_ESE_EVT_WTX) {
-		nfc_info(&ndev->nfc_dev->dev, "eSE APDU WTX\n");
+		kfree_skb(skb);
+		return;
+	}
+
+	/* The eSE sends its ATR as an event before any APDU transaction. */
+	if (event == NXP_NCI_ESE_EVT_TRANSACTION && !info->se_cb) {
 		kfree_skb(skb);
 		return;
 	}
