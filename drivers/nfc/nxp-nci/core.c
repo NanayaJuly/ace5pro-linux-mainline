@@ -40,6 +40,10 @@
 #define NXP_NCI_ESE_EVT_TRANSACTION	0x12
 #define NXP_NCI_ESE_EVT_WTX		0x11
 #define NXP_NCI_HCI_ADM_CREATE_PIPE	0x10
+#define NXP_NCI_HCI_IDENTITY_GATE	0x05
+#define NXP_NCI_HCI_HOST_LIST_INDEX	0x04
+#define NXP_NCI_HCI_GATES_LIST_INDEX	0x06
+#define NXP_NCI_HCI_HOST_TYPE_LIST_INDEX 0x07
 
 static int nxp_nci_open(struct nci_dev *ndev)
 {
@@ -221,7 +225,25 @@ static int nxp_nci_mode_set(struct nci_dev *ndev, u8 se_idx, u8 mode)
 	return 0;
 }
 
-static int nxp_nci_open_ese_apdu_pipe(struct nci_dev *ndev)
+static int nxp_nci_query_hci_param(struct nci_dev *ndev, u8 gate, u8 idx,
+				   const char *name)
+{
+	struct sk_buff *skb = NULL;
+	int r;
+
+	r = nci_hci_get_param(ndev, gate, idx, &skb);
+	nfc_info(&ndev->nfc_dev->dev, "HCI %s: %d len %u\n",
+		 name, r, skb ? skb->len : 0);
+	if (!r && skb)
+		print_hex_dump(KERN_INFO, "hci param: ",
+			       DUMP_PREFIX_OFFSET, 16, 1,
+			       skb->data, skb->len, false);
+	kfree_skb(skb);
+	return r;
+}
+
+static int nxp_nci_create_hci_pipe(struct nci_dev *ndev, u8 src_gate,
+				   u8 dest_host, u8 dest_gate)
 {
 	struct {
 		u8 src_host;
@@ -230,54 +252,37 @@ static int nxp_nci_open_ese_apdu_pipe(struct nci_dev *ndev)
 		u8 dest_gate;
 		u8 pipe;
 	} __packed *resp;
-	static const u8 params[][3] = {
-		{ NXP_NCI_ESE_APDU_GATE, NXP_NCI_NFCEE_ESE_ID,
-		  NXP_NCI_ESE_APDU_GATE },
-		{ 0x00, NXP_NCI_NFCEE_ESE_ID, NXP_NCI_ESE_APDU_GATE },
-	};
+	u8 params[3] = { src_gate, dest_host, dest_gate };
 	struct sk_buff *skb = NULL;
 	u8 pipe;
-	int r, i;
+	int r;
 
-	if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
-	    NCI_HCI_INVALID_PIPE) {
-		for (i = 0; i < ARRAY_SIZE(params); i++) {
-			skb = NULL;
-			r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
-					     NXP_NCI_HCI_ADM_CREATE_PIPE,
-					     params[i], sizeof(params[i]),
-					     &skb);
-			nfc_info(&ndev->nfc_dev->dev,
-				 "eSE APDU pipe create[%d]: %d\n", i, r);
-			if (!r && skb && skb->len >= sizeof(*resp)) {
-				resp = (void *)skb->data;
-				pipe = resp->pipe;
-				kfree_skb(skb);
-				if (pipe < NCI_HCI_MAX_PIPES) {
-					ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] = pipe;
-					ndev->hci_dev->pipes[pipe].gate =
-						NXP_NCI_ESE_APDU_GATE;
-					ndev->hci_dev->pipes[pipe].host =
-						NXP_NCI_NFCEE_ESE_ID;
-					nfc_info(&ndev->nfc_dev->dev,
-						 "eSE APDU pipe id: 0x%02x\n",
-						 pipe);
-					break;
-				}
-			}
-			kfree_skb(skb);
-			skb = NULL;
-		}
-		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
-		    NCI_HCI_INVALID_PIPE)
-			return -EPROTO;
+	r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
+			     NXP_NCI_HCI_ADM_CREATE_PIPE,
+			     params, sizeof(params), &skb);
+	nfc_info(&ndev->nfc_dev->dev,
+		 "HCI pipe create 0x%02x -> 0x%02x/0x%02x: %d\n",
+		 src_gate, dest_host, dest_gate, r);
+	if (r || !skb || skb->len < sizeof(*resp)) {
+		kfree_skb(skb);
+		return r ? r : -EPROTO;
 	}
+	resp = (void *)skb->data;
+	pipe = resp->pipe;
+	kfree_skb(skb);
+	if (pipe >= NCI_HCI_MAX_PIPES)
+		return -EPROTO;
+	ndev->hci_dev->gate2pipe[dest_gate] = pipe;
+	ndev->hci_dev->pipes[pipe].gate = dest_gate;
+	ndev->hci_dev->pipes[pipe].host = dest_host;
+	nfc_info(&ndev->nfc_dev->dev, "HCI pipe id: 0x%02x\n", pipe);
 
 	skb = NULL;
-	r = nci_hci_send_cmd(ndev, NXP_NCI_ESE_APDU_GATE,
-			     NCI_HCI_ANY_OPEN_PIPE, NULL, 0, &skb);
+	r = nci_hci_send_cmd(ndev, dest_gate, NCI_HCI_ANY_OPEN_PIPE,
+			     NULL, 0, &skb);
 	kfree_skb(skb);
-	nfc_info(&ndev->nfc_dev->dev, "eSE APDU pipe open: %d\n", r);
+	nfc_info(&ndev->nfc_dev->dev, "HCI pipe open gate 0x%02x: %d\n",
+		 dest_gate, r);
 	return r;
 }
 
@@ -290,14 +295,36 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 		return r;
 
 	/* Power/link the NFCEE once it is enabled. The eSE is reached through
-	 * the static HCI APDU pipe, not an NCI logical connection. */
+	 * the HCI APDU gate pipe, not an NCI logical connection. */
 	if (se_idx == NXP_NCI_NFCEE_ESE_ID) {
 		nxp_nci_nfcee_power_link(ndev, se_idx,
 					 NXP_NCI_NFCEE_POWER_LINK_ON);
 		if (!ndev->hci_dev->conn_info)
 			return -EPROTO;
 		msleep(50);
-		nxp_nci_open_ese_apdu_pipe(ndev);
+		nxp_nci_query_hci_param(ndev, NCI_HCI_ADMIN_GATE,
+					NXP_NCI_HCI_HOST_LIST_INDEX,
+					"host list");
+		nxp_nci_query_hci_param(ndev, NCI_HCI_ADMIN_GATE,
+					NXP_NCI_HCI_HOST_TYPE_LIST_INDEX,
+					"host type list");
+		if (ndev->hci_dev->gate2pipe[NXP_NCI_HCI_IDENTITY_GATE] ==
+		    NCI_HCI_INVALID_PIPE) {
+			r = nxp_nci_create_hci_pipe(ndev,
+						   NXP_NCI_HCI_IDENTITY_GATE,
+						   NXP_NCI_NFCEE_ESE_ID,
+						   NXP_NCI_HCI_IDENTITY_GATE);
+			if (!r)
+				nxp_nci_query_hci_param(ndev,
+							NXP_NCI_HCI_IDENTITY_GATE,
+							NXP_NCI_HCI_GATES_LIST_INDEX,
+							"eSE gates");
+		}
+		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
+		    NCI_HCI_INVALID_PIPE)
+			nxp_nci_create_hci_pipe(ndev, NXP_NCI_ESE_APDU_GATE,
+					       NXP_NCI_NFCEE_ESE_ID,
+					       NXP_NCI_ESE_APDU_GATE);
 		return 0;
 	}
 
