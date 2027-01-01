@@ -569,6 +569,10 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x06,
 				      host_type, sizeof(host_type));
 		nfc_info(&ndev->nfc_dev->dev, "HCI host type: %d\n", r);
+		/* NXP writes the session identity after the host setup. */
+		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x01,
+				      (const u8 *)"HUMMER01", 8);
+		nfc_info(&ndev->nfc_dev->dev, "HCI session id set: %d\n", r);
 	}
 
 	/* Query the HCI host list and host type list for the record. */
