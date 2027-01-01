@@ -362,11 +362,9 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 	if (r)
 		return r;
 
-	/* Power/link the NFCEE once it is enabled. The eSE is reached through
-	 * the HCI APDU gate pipe, not an NCI logical connection. */
+	/* The eSE is reached through the HCI APDU gate pipe, not an NCI
+	 * logical connection. */
 	if (se_idx == NXP_NCI_NFCEE_ESE_ID) {
-		nxp_nci_nfcee_power_link(ndev, se_idx,
-					 NXP_NCI_NFCEE_POWER_LINK_ON);
 		if (!ndev->hci_dev->conn_info)
 			return -EPROTO;
 		msleep(50);
@@ -1090,6 +1088,10 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 	if (r)
 		nfc_info(&ndev->nfc_dev->dev,
 			 "NXP RF config block 14 response: %d (ignored)\n", r);
+
+	/* Stock HAL configures the eSE power/link always-on at core init. */
+	nxp_nci_nfcee_power_link(ndev, NXP_NCI_NFCEE_ESE_ID,
+				 NXP_NCI_NFCEE_POWER_LINK_ON);
 
 	return 0;
 
