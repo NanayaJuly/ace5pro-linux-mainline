@@ -253,6 +253,9 @@ int nci_hci_send_cmd(struct nci_dev *ndev, u8 gate, u8 cmd,
 			*skb = conn_info->rx_skb;
 	}
 
+	if (r)
+		pr_debug("pipe %u cmd 0x%02x failed: %d\n", pipe, cmd, r);
+
 	return r;
 }
 EXPORT_SYMBOL(nci_hci_send_cmd);
@@ -760,9 +763,16 @@ int nci_hci_dev_session_init(struct nci_dev *ndev)
 		/* Restore gate<->pipe table from some proprietary location. */
 		r = ndev->ops->hci_load_session(ndev);
 	} else {
-		r = nci_hci_clear_all_pipes(ndev);
-		if (r < 0)
-			goto exit;
+		/* NXP's NCI 2.0 HCI network (static connection) keeps its
+		 * static eSE/UICC pipes and just re-opens the gate pipes
+		 * before writing a new session identity; clearing all pipes
+		 * is rejected or would drop those static pipes.
+		 */
+		if (!(ndev->nfcc_features & NCI_FEAT_HCI_NETWORK)) {
+			r = nci_hci_clear_all_pipes(ndev);
+			if (r < 0)
+				goto exit;
+		}
 
 		r = nci_hci_dev_connect_gates(ndev,
 					      ndev->hci_dev->init_data.gate_count,
