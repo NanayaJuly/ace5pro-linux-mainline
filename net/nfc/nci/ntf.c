@@ -132,6 +132,17 @@ static int nci_core_conn_intf_error_ntf_packet(struct nci_dev *ndev,
 
 	pr_debug("status 0x%x, conn_id %d\n", ntf->status, ntf->conn_id);
 
+	/* Complete a pending HCI request on the static connection. */
+	if (ntf->conn_id == NCI_STATIC_HCI_CONN_ID) {
+		const struct nci_conn_info *conn_info;
+
+		conn_info = nci_get_conn_info_by_conn_id(ndev, ntf->conn_id);
+		if (conn_info && conn_info->data_exchange_cb)
+			conn_info->data_exchange_cb(conn_info->data_exchange_cb_context,
+						    NULL, -EIO);
+		return 0;
+	}
+
 	/* complete the data exchange transaction, if exists */
 	if (test_bit(NCI_DATA_EXCHANGE, &ndev->flags))
 		nci_data_exchange_complete(ndev, NULL, ntf->conn_id, -EIO);

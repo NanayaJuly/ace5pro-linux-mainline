@@ -230,36 +230,47 @@ static int nxp_nci_open_ese_apdu_pipe(struct nci_dev *ndev)
 		u8 dest_gate;
 		u8 pipe;
 	} __packed *resp;
-	const u8 params[3] = {
-		NXP_NCI_ESE_APDU_GATE,
-		NXP_NCI_NFCEE_ESE_ID,
-		NXP_NCI_ESE_APDU_GATE,
+	static const u8 params[][3] = {
+		{ NXP_NCI_ESE_APDU_GATE, NXP_NCI_NFCEE_ESE_ID,
+		  NXP_NCI_ESE_APDU_GATE },
+		{ 0x00, NXP_NCI_NFCEE_ESE_ID, NXP_NCI_ESE_APDU_GATE },
 	};
 	struct sk_buff *skb = NULL;
 	u8 pipe;
-	int r;
+	int r, i;
 
 	if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
 	    NCI_HCI_INVALID_PIPE) {
-		r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
-				     NXP_NCI_HCI_ADM_CREATE_PIPE,
-				     params, sizeof(params), &skb);
-		nfc_info(&ndev->nfc_dev->dev,
-			 "eSE APDU pipe create: %d\n", r);
-		if (r || !skb || skb->len < sizeof(*resp)) {
+		for (i = 0; i < ARRAY_SIZE(params); i++) {
+			skb = NULL;
+			r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
+					     NXP_NCI_HCI_ADM_CREATE_PIPE,
+					     params[i], sizeof(params[i]),
+					     &skb);
+			nfc_info(&ndev->nfc_dev->dev,
+				 "eSE APDU pipe create[%d]: %d\n", i, r);
+			if (!r && skb && skb->len >= sizeof(*resp)) {
+				resp = (void *)skb->data;
+				pipe = resp->pipe;
+				kfree_skb(skb);
+				if (pipe < NCI_HCI_MAX_PIPES) {
+					ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] = pipe;
+					ndev->hci_dev->pipes[pipe].gate =
+						NXP_NCI_ESE_APDU_GATE;
+					ndev->hci_dev->pipes[pipe].host =
+						NXP_NCI_NFCEE_ESE_ID;
+					nfc_info(&ndev->nfc_dev->dev,
+						 "eSE APDU pipe id: 0x%02x\n",
+						 pipe);
+					break;
+				}
+			}
 			kfree_skb(skb);
-			return r ? r : -EPROTO;
+			skb = NULL;
 		}
-		resp = (void *)skb->data;
-		pipe = resp->pipe;
-		kfree_skb(skb);
-		if (pipe >= NCI_HCI_MAX_PIPES)
+		if (ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] ==
+		    NCI_HCI_INVALID_PIPE)
 			return -EPROTO;
-		ndev->hci_dev->gate2pipe[NXP_NCI_ESE_APDU_GATE] = pipe;
-		ndev->hci_dev->pipes[pipe].gate = NXP_NCI_ESE_APDU_GATE;
-		ndev->hci_dev->pipes[pipe].host = NXP_NCI_NFCEE_ESE_ID;
-		nfc_info(&ndev->nfc_dev->dev,
-			 "eSE APDU pipe id: 0x%02x\n", pipe);
 	}
 
 	skb = NULL;
@@ -285,6 +296,7 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 					 NXP_NCI_NFCEE_POWER_LINK_ON);
 		if (!ndev->hci_dev->conn_info)
 			return -EPROTO;
+		msleep(50);
 		nxp_nci_open_ese_apdu_pipe(ndev);
 		return 0;
 	}
@@ -459,6 +471,27 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x06,
 				      host_type, sizeof(host_type));
 		nfc_info(&ndev->nfc_dev->dev, "HCI host type: %d\n", r);
+	}
+
+	/* Query the HCI host list and host type list for the record. */
+	{
+		static const u8 query_idx[] = { 0x04, 0x07 };
+
+		for (r = 0; r < ARRAY_SIZE(query_idx); r++) {
+			struct sk_buff *qskb = NULL;
+			int qr = nci_hci_get_param(ndev,
+						   NCI_HCI_ADMIN_GATE,
+						   query_idx[r], &qskb);
+
+			nfc_info(&ndev->nfc_dev->dev,
+				 "HCI param 0x%02x: %d len %u\n",
+				 query_idx[r], qr, qskb ? qskb->len : 0);
+			if (!qr && qskb)
+				print_hex_dump(KERN_INFO, "hci param: ",
+					       DUMP_PREFIX_OFFSET, 16, 1,
+					       qskb->data, qskb->len, false);
+			kfree_skb(qskb);
+		}
 	}
 
 	return 0;
