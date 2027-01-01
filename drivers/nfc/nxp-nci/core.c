@@ -242,6 +242,30 @@ static int nxp_nci_query_hci_param(struct nci_dev *ndev, u8 gate, u8 idx,
 	return r;
 }
 
+static void nxp_nci_query_ese_session_id(struct nci_dev *ndev)
+{
+	static const u8 params[] = { 0x01, 0xa0, 0xeb };
+	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+	int r, i;
+
+	for (i = 0; i < 5; i++) {
+		info->get_cfg_len = 0;
+		r = nci_core_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD,
+				 sizeof(params), params);
+		nfc_info(&ndev->nfc_dev->dev,
+			 "eSE session id query[%d]: %d len %u\n",
+			 i, r, info->get_cfg_len);
+		if (!r && info->get_cfg_len)
+			print_hex_dump(KERN_INFO, "ese session id: ",
+				       DUMP_PREFIX_OFFSET, 16, 1,
+				       info->get_cfg, info->get_cfg_len, false);
+		if (!r && info->get_cfg_len >= 10 && info->get_cfg[0] == 0 &&
+		    info->get_cfg[1] == 1)
+			break;
+		msleep(20);
+	}
+}
+
 static int nxp_nci_query_ese_pipe_status(struct nci_dev *ndev)
 {
 	static const u8 params[] = { 0x02, 0xa0, 0x23, 0xa0, 0x22 };
@@ -352,6 +376,7 @@ static int nxp_nci_enable_se(struct nci_dev *ndev, u32 se_idx)
 		nxp_nci_query_hci_param(ndev, NCI_HCI_ADMIN_GATE,
 					NXP_NCI_HCI_HOST_TYPE_LIST_INDEX,
 					"host type list");
+		nxp_nci_query_ese_session_id(ndev);
 		if (nxp_nci_query_ese_pipe_status(ndev))
 			return 0;
 		if (ndev->hci_dev->gate2pipe[NXP_NCI_HCI_IDENTITY_GATE] ==
