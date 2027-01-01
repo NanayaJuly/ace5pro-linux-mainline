@@ -99,6 +99,30 @@ static u8 nci_core_init_rsp_packet_v1(struct nci_dev *ndev,
 	return NCI_STATUS_OK;
 }
 
+static int nci_setup_static_hci_conn(struct nci_dev *ndev, u8 payload_len,
+				     u8 credits)
+{
+	struct nci_conn_info *conn_info;
+
+	conn_info = nci_get_conn_info_by_conn_id(ndev,
+						 NCI_STATIC_HCI_CONN_ID);
+	if (!conn_info) {
+		conn_info = devm_kzalloc_obj(&ndev->nfc_dev->dev, *conn_info);
+		if (!conn_info)
+			return -ENOMEM;
+
+		conn_info->conn_id = NCI_STATIC_HCI_CONN_ID;
+		INIT_LIST_HEAD(&conn_info->list);
+		list_add(&conn_info->list, &ndev->conn_info_list);
+	}
+
+	conn_info->max_pkt_payload_len = payload_len;
+	conn_info->initial_num_credits = credits;
+	atomic_set(&conn_info->credits_cnt, credits);
+	ndev->hci_dev->conn_info = conn_info;
+	return 0;
+}
+
 static u8 nci_core_init_rsp_packet_v2(struct nci_dev *ndev,
 				      const struct sk_buff *skb)
 {
@@ -152,6 +176,19 @@ static u8 nci_core_init_rsp_packet_v2(struct nci_dev *ndev,
 	ndev->max_ctrl_pkt_payload_len =
 			rsp->max_ctrl_pkt_payload_len;
 	ndev->max_size_for_large_params = NCI_MAX_LARGE_PARAMS_NCI_v2;
+
+	/*
+	 * NCI 2.0 with the HCI network feature advertises a static HCI
+	 * connection in CORE_INIT_RSP: its payload size and initial credits.
+	 * No CORE_CONN_CREATE is sent for it; data packets use connection
+	 * ID 3 directly, as the NXP stack does.
+	 */
+	if (ndev->nfcc_features & NCI_FEAT_HCI_NETWORK) {
+		if (nci_setup_static_hci_conn(ndev,
+					      rsp->max_data_pkt_hci_payload_len,
+					      rsp->number_of_hci_credit))
+			return NCI_STATUS_REJECTED;
+	}
 
 	return NCI_STATUS_OK;
 }
