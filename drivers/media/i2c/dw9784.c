@@ -75,7 +75,7 @@ static int dw9784_power_on(struct dw9784 *d)
 			return ret;
 		}
 	}
-	usleep_range(10000, 11000);
+	usleep_range(20000, 21000);
 	d->powered = true;
 	return 0;
 }
