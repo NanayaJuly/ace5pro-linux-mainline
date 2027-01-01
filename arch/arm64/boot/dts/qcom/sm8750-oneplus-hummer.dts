@@ -1277,7 +1277,8 @@
 
 /* Main: Sony IMX906 on CCI0 master 1 into CSIPHY5 (C-PHY, three trios). */
 &cci0_i2c1 {
-	clock-frequency = <400000>;
+	/* Stock OISDriver freqMode 3 = fast-plus (1 MHz), shared with main. */
+	clock-frequency = <1000000>;
 
 	camera@1a {
 		compatible = "sony,imx906";
