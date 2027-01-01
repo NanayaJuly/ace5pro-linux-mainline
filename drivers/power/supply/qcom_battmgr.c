@@ -172,6 +172,8 @@ MODULE_PARM_DESC(charge_hold_floor,
 #define NOTIF_OPLUS_UFCS_DISABLE_MOS			0x73
 #define NOTIF_OPLUS_PD_SOURCECAP_DONE			0x79
 #define NOTIF_OPLUS_POWER_ROLE_STATUS			0x7d
+/* Sent by SM8750 firmware without any state this driver consumes. */
+#define NOTIF_OPLUS_UNUSED_7F				0x7f
 
 #define NOTIF_XM_PROPERTY				0x50
 #define BATTMGR_XM_PROPERTY_GET				0x50
@@ -2988,6 +2990,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				schedule_work(&battmgr->oplus_cid_work);
 			return;
 		case NOTIF_OPLUS_UFCS_DISABLE_MOS:
+		case NOTIF_OPLUS_UNUSED_7F:
 			return;
 		}
 	}
