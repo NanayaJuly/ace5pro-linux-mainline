@@ -88,7 +88,13 @@ static int fenced_write(struct a6xx_gpu *a6xx_gpu, u32 offset, u32 value, u32 ma
 		 * warning will allow gpu to move to power collapse which
 		 * defeats the purpose of continuous polling for 2 ms
 		 */
-		dev_err_ratelimited(gmu->dev, "delay in fenced register write (0x%x)\n",
+		/*
+		 * The write itself succeeded; the fence status only took
+		 * longer than 2 ms to clear (typically while the GPU wakes
+		 * from power collapse). Keep it at debug level so an idle
+		 * GPU does not make this look like an error.
+		 */
+		dev_dbg_ratelimited(gmu->dev, "delay in fenced register write (0x%x)\n",
 				offset);
 		return 0;
 	}
