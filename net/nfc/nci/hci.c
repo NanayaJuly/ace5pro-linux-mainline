@@ -504,9 +504,6 @@ void nci_hci_data_received_cb(void *context,
 	pipe = NCI_HCP_MSG_GET_PIPE(packet->header);
 	pr_debug("HCI RX pipe %u type %u inst 0x%02x len %u\n", pipe, type,
 		 NCI_HCP_MSG_GET_CMD(packet->message.header), hcp_skb->len);
-	if (pipe >= 0x10)
-		print_hex_dump(KERN_INFO, "hci rx: ", DUMP_PREFIX_OFFSET,
-			       16, 1, hcp_skb->data, hcp_skb->len, false);
 	if (type == NCI_HCI_HCP_RESPONSE) {
 		skb_pull(hcp_skb, NCI_HCI_HCP_PACKET_HEADER_LEN);
 		nci_hci_hcp_message_rx(ndev, pipe, type,

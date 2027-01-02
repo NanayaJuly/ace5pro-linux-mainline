@@ -198,8 +198,8 @@ static int nxp_nci_nfcee_power_link(struct nci_dev *ndev, u8 se_idx, u8 state)
 
 	r = nci_core_cmd(ndev, NCI_OP_NFCEE_POWER_LINK_CTRL_CMD,
 			 sizeof(payload), payload);
-	nfc_info(&ndev->nfc_dev->dev,
-		 "NFCEE 0x%x power/link state 0x%x: %d\n", se_idx, state, r);
+	pr_debug("NFCEE 0x%x power/link state 0x%x: %d\n",
+		 se_idx, state, r);
 	return r;
 }
 
@@ -234,12 +234,7 @@ static int nxp_nci_query_hci_param(struct nci_dev *ndev, u8 gate, u8 idx,
 	int r;
 
 	r = nci_hci_get_param(ndev, gate, idx, &skb);
-	nfc_info(&ndev->nfc_dev->dev, "HCI %s: %d len %u\n",
-		 name, r, skb ? skb->len : 0);
-	if (!r && skb)
-		print_hex_dump(KERN_INFO, "hci param: ",
-			       DUMP_PREFIX_OFFSET, 16, 1,
-			       skb->data, skb->len, false);
+	pr_debug("HCI %s: %d len %u\n", name, r, skb ? skb->len : 0);
 	kfree_skb(skb);
 	return r;
 }
@@ -254,13 +249,8 @@ static void nxp_nci_query_ese_session_id(struct nci_dev *ndev)
 		info->get_cfg_len = 0;
 		r = nci_core_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD,
 				 sizeof(params), params);
-		nfc_info(&ndev->nfc_dev->dev,
-			 "eSE session id query[%d]: %d len %u\n",
+		pr_debug("eSE session id query[%d]: %d len %u\n",
 			 i, r, info->get_cfg_len);
-		if (!r && info->get_cfg_len)
-			print_hex_dump(KERN_INFO, "ese session id: ",
-				       DUMP_PREFIX_OFFSET, 16, 1,
-				       info->get_cfg, info->get_cfg_len, false);
 		if (!r && info->get_cfg_len >= 10 && info->get_cfg[0] == 0 &&
 		    info->get_cfg[1] == 1)
 			break;
@@ -278,14 +268,11 @@ static int nxp_nci_query_ese_pipe_status(struct nci_dev *ndev)
 	info->get_cfg_len = 0;
 	r = nci_core_cmd(ndev, NCI_OP_CORE_GET_CONFIG_CMD,
 			 sizeof(params), params);
-	nfc_info(&ndev->nfc_dev->dev,
-		 "eSE pipe status query: %d len %u\n", r, info->get_cfg_len);
+	pr_debug("eSE pipe status query: %d len %u\n", r, info->get_cfg_len);
 	if (r || info->get_cfg_len < 2)
 		return 0;
 	if (info->get_cfg[0] != NCI_STATUS_OK)
 		return 0;
-	print_hex_dump(KERN_INFO, "ese pipe status: ", DUMP_PREFIX_OFFSET,
-		       16, 1, info->get_cfg, info->get_cfg_len, false);
 	num = info->get_cfg[1];
 	pos = 2;
 	while (num-- && pos + 2 < info->get_cfg_len) {
@@ -330,8 +317,7 @@ static int nxp_nci_create_hci_pipe(struct nci_dev *ndev, u8 src_gate,
 	r = nci_hci_send_cmd(ndev, NCI_HCI_ADMIN_GATE,
 			     NXP_NCI_HCI_ADM_CREATE_PIPE,
 			     params, sizeof(params), &skb);
-	nfc_info(&ndev->nfc_dev->dev,
-		 "HCI pipe create 0x%02x -> 0x%02x/0x%02x: %d\n",
+	pr_debug("HCI pipe create 0x%02x -> 0x%02x/0x%02x: %d\n",
 		 src_gate, dest_host, dest_gate, r);
 	if (r || !skb || skb->len < sizeof(*resp)) {
 		kfree_skb(skb);
@@ -345,14 +331,13 @@ static int nxp_nci_create_hci_pipe(struct nci_dev *ndev, u8 src_gate,
 	ndev->hci_dev->gate2pipe[dest_gate] = pipe;
 	ndev->hci_dev->pipes[pipe].gate = dest_gate;
 	ndev->hci_dev->pipes[pipe].host = dest_host;
-	nfc_info(&ndev->nfc_dev->dev, "HCI pipe id: 0x%02x\n", pipe);
+	pr_debug("HCI pipe id: 0x%02x\n", pipe);
 
 	skb = NULL;
 	r = nci_hci_send_cmd(ndev, dest_gate, NCI_HCI_ANY_OPEN_PIPE,
 			     NULL, 0, &skb);
 	kfree_skb(skb);
-	nfc_info(&ndev->nfc_dev->dev, "HCI pipe open gate 0x%02x: %d\n",
-		 dest_gate, r);
+	pr_debug("HCI pipe open gate 0x%02x: %d\n", dest_gate, r);
 	return r;
 }
 
@@ -432,8 +417,7 @@ static void nxp_nci_hci_event_received(struct nci_dev *ndev, u8 pipe, u8 event,
 		return;
 	}
 
-	nfc_info(&ndev->nfc_dev->dev, "eSE APDU event 0x%02x len %u\n",
-		 event, skb->len);
+	pr_debug("eSE APDU event 0x%02x len %u\n", event, skb->len);
 
 	/* WTX asks for more time; the actual response follows on the pipe. */
 	if (event == NXP_NCI_ESE_EVT_WTX) {
@@ -586,35 +570,14 @@ static int nxp_nci_discover_se(struct nci_dev *ndev)
 
 		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x03,
 				      whitelist, sizeof(whitelist));
-		nfc_info(&ndev->nfc_dev->dev, "HCI whitelist: %d\n", r);
+		pr_debug("HCI whitelist: %d\n", r);
 		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x06,
 				      host_type, sizeof(host_type));
-		nfc_info(&ndev->nfc_dev->dev, "HCI host type: %d\n", r);
+		pr_debug("HCI host type: %d\n", r);
 		/* NXP writes the session identity after the host setup. */
 		r = nci_hci_set_param(ndev, NCI_HCI_ADMIN_GATE, 0x01,
 				      (const u8 *)"HUMMER01", 8);
-		nfc_info(&ndev->nfc_dev->dev, "HCI session id set: %d\n", r);
-	}
-
-	/* Query the HCI host list and host type list for the record. */
-	{
-		static const u8 query_idx[] = { 0x04, 0x07 };
-
-		for (r = 0; r < ARRAY_SIZE(query_idx); r++) {
-			struct sk_buff *qskb = NULL;
-			int qr = nci_hci_get_param(ndev,
-						   NCI_HCI_ADMIN_GATE,
-						   query_idx[r], &qskb);
-
-			nfc_info(&ndev->nfc_dev->dev,
-				 "HCI param 0x%02x: %d len %u\n",
-				 query_idx[r], qr, qskb ? qskb->len : 0);
-			if (!qr && qskb)
-				print_hex_dump(KERN_INFO, "hci param: ",
-					       DUMP_PREFIX_OFFSET, 16, 1,
-					       qskb->data, qskb->len, false);
-			kfree_skb(qskb);
-		}
+		pr_debug("HCI session id set: %d\n", r);
 	}
 
 	return 0;
@@ -631,9 +594,6 @@ static int nxp_nci_nfcee_discover_ntf(struct nci_dev *ndev,
 
 	if (skb->len < 3)
 		return 0;
-
-	print_hex_dump(KERN_INFO, "nxp nfcee discover ntf: ",
-		       DUMP_PREFIX_OFFSET, 16, 1, skb->data, skb->len, false);
 
 	nfcee_id = skb->data[0];
 	status = skb->data[1];
@@ -1113,8 +1073,11 @@ static int nxp_nci_post_setup(struct nci_dev *ndev)
 			 "NXP RF config block 14 response: %d (ignored)\n", r);
 
 	/* Stock HAL configures the eSE power/link always-on at core init. */
-	nxp_nci_nfcee_power_link(ndev, NXP_NCI_NFCEE_ESE_ID,
-				 NXP_NCI_NFCEE_POWER_LINK_ON);
+	r = nxp_nci_nfcee_power_link(ndev, NXP_NCI_NFCEE_ESE_ID,
+				     NXP_NCI_NFCEE_POWER_LINK_ON);
+	if (r)
+		nfc_info(&ndev->nfc_dev->dev,
+			 "NFCEE 0xc0 power/link state 0x3: %d\n", r);
 
 	return 0;
 
