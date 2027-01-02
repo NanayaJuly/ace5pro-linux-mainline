@@ -1,8 +1,8 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+﻿/* SPDX-License-Identifier: GPL-2.0-only */
 /*
  * Copyright (C) 2014  NXP Semiconductors  All rights reserved.
  *
- * Authors: Clément Perrochaud <clement.perrochaud@nxp.com>
+ * Authors: Cl茅ment Perrochaud <clement.perrochaud@nxp.com>
  *
  * Derived from PN544 device driver:
  * Copyright (C) 2012  Intel Corporation. All rights reserved.
@@ -25,7 +25,8 @@
 enum nxp_nci_mode {
 	NXP_NCI_MODE_COLD,
 	NXP_NCI_MODE_NCI,
-	NXP_NCI_MODE_FW
+	NXP_NCI_MODE_FW,
+	NXP_NCI_MODE_RAW,
 };
 
 struct nxp_nci_phy_ops {

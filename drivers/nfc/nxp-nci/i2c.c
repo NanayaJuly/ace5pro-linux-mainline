@@ -14,14 +14,20 @@
 
 #include <linux/acpi.h>
 #include <linux/delay.h>
+#include <linux/fs.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/ioctl.h>
 #include <linux/irq.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/nfc.h>
 #include <linux/property.h>
 #include <linux/gpio/consumer.h>
+#include <linux/slab.h>
+#include <linux/uaccess.h>
 #include <linux/unaligned.h>
+#include <linux/wait.h>
 
 #include <net/nfc/nfc.h>
 
@@ -36,6 +42,16 @@
  */
 #define NXP_NCI_I2C_MAX_PAYLOAD	0x22a
 
+/* NXP TML userspace ABI, as used by the Android NFC HAL. */
+#define NXP_NCI_RAW_MAGIC		0xE9
+#define NXP_NCI_RAW_SET_PWR		_IOW(NXP_NCI_RAW_MAGIC, 0x01, u32)
+#define NXP_NCI_RAW_ESE_SET_PWR		_IOW(NXP_NCI_RAW_MAGIC, 0x02, u32)
+#define NXP_NCI_RAW_ESE_GET_PWR		_IOR(NXP_NCI_RAW_MAGIC, 0x03, u32)
+#define NXP_NCI_RAW_SET_READ_PENDING	_IOW(NXP_NCI_RAW_MAGIC, 0x04, u32)
+#define NXP_NCI_RAW_GET_GPIO_STATUS	_IOR(NXP_NCI_RAW_MAGIC, 0x05, u32)
+#define NXP_NCI_RAW_GET_PLATFORM_TYPE	_IO(NXP_NCI_RAW_MAGIC, 0x04)
+#define NXP_NCI_RAW_GET_IRQ_STATE	_IO(NXP_NCI_RAW_MAGIC, 0x06)
+
 struct nxp_nci_i2c_phy {
 	struct i2c_client *i2c_dev;
 	struct nci_dev *ndev;
@@ -47,6 +63,15 @@ struct nxp_nci_i2c_phy {
 			 * < 0 if hardware error occurred (e.g. i2c err)
 			 * and prevents normal operation.
 			 */
+
+	/* Raw TML transport for the Android NXP NFC HAL. */
+	struct miscdevice raw_misc;
+	struct mutex raw_lock;
+	wait_queue_head_t raw_wait;
+	unsigned int raw_open_count;
+	bool raw_irq_ready;
+	bool raw_abort;
+	bool raw_irq_masked;
 };
 
 static int nxp_nci_i2c_set_mode(void *phy_id,
@@ -93,6 +118,308 @@ static int nxp_nci_i2c_write(void *phy_id, struct sk_buff *skb)
 
 	return r;
 }
+
+static int nxp_nci_i2c_raw_set_power(struct nxp_nci_i2c_phy *phy,
+				     unsigned long arg)
+{
+	switch (arg) {
+	case 0: /* power off */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+		gpiod_set_value_cansleep(phy->gpiod_en, 0);
+		msleep(10);
+		break;
+	case 1: /* power on */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+		gpiod_set_value_cansleep(phy->gpiod_en, 1);
+		msleep(10);
+		break;
+	case 2: /* firmware download with VEN pulse */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 1);
+		gpiod_set_value_cansleep(phy->gpiod_en, 0);
+		msleep(10);
+		gpiod_set_value_cansleep(phy->gpiod_en, 1);
+		msleep(10);
+		break;
+	case 3: /* ISO reset: handled by the controller */
+	case 7: /* NFC enable */
+	case 8: /* NFC disable */
+		break;
+	case 4: /* firmware download GPIO high */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 1);
+		msleep(10);
+		break;
+	case 5: /* VEN hard reset */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+		gpiod_set_value_cansleep(phy->gpiod_en, 0);
+		msleep(10);
+		gpiod_set_value_cansleep(phy->gpiod_en, 1);
+		msleep(10);
+		break;
+	case 6: /* firmware download GPIO low */
+		gpiod_set_value_cansleep(phy->gpiod_fw, 0);
+		msleep(10);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	return 0;
+}
+
+static int nxp_nci_i2c_raw_open(struct inode *inode, struct file *file)
+{
+	struct miscdevice *misc = file->private_data;
+	struct nxp_nci_i2c_phy *phy =
+		container_of(misc, struct nxp_nci_i2c_phy, raw_misc);
+	struct nci_dev *ndev = phy->ndev;
+	struct nxp_nci_info *info;
+	int r = 0;
+
+	if (!ndev)
+		return -ENODEV;
+
+	info = nci_get_drvdata(ndev);
+	mutex_lock(&phy->raw_lock);
+	mutex_lock(&info->info_lock);
+	if (info->mode != NXP_NCI_MODE_COLD &&
+	    info->mode != NXP_NCI_MODE_RAW) {
+		r = -EBUSY;
+		goto unlock;
+	}
+
+	if (phy->raw_open_count == 0) {
+		phy->raw_irq_ready = false;
+		phy->raw_abort = false;
+		if (phy->raw_irq_masked) {
+			phy->raw_irq_masked = false;
+			enable_irq(phy->i2c_dev->irq);
+		}
+	}
+	phy->raw_open_count++;
+	info->mode = NXP_NCI_MODE_RAW;
+	file->private_data = phy;
+
+unlock:
+	mutex_unlock(&info->info_lock);
+	mutex_unlock(&phy->raw_lock);
+	return r;
+}
+
+static int nxp_nci_i2c_raw_release(struct inode *inode, struct file *file)
+{
+	struct nxp_nci_i2c_phy *phy = file->private_data;
+	struct nxp_nci_info *info;
+
+	if (!phy || !phy->ndev)
+		return 0;
+
+	info = nci_get_drvdata(phy->ndev);
+	mutex_lock(&phy->raw_lock);
+	if (phy->raw_open_count > 0)
+		phy->raw_open_count--;
+	phy->raw_abort = true;
+	wake_up_interruptible_all(&phy->raw_wait);
+	if (phy->raw_open_count == 0) {
+		mutex_lock(&info->info_lock);
+		if (phy->raw_irq_masked) {
+			phy->raw_irq_masked = false;
+			enable_irq(phy->i2c_dev->irq);
+		}
+		if (info->mode == NXP_NCI_MODE_RAW)
+			info->mode = NXP_NCI_MODE_COLD;
+		mutex_unlock(&info->info_lock);
+	}
+	mutex_unlock(&phy->raw_lock);
+
+	return 0;
+}
+
+static ssize_t nxp_nci_i2c_raw_read(struct file *file, char __user *buf,
+				    size_t count, loff_t *offset)
+{
+	struct nxp_nci_i2c_phy *phy = file->private_data;
+	struct nxp_nci_info *info;
+	struct i2c_client *client;
+	unsigned char *tmp;
+	int r;
+
+	if (!phy || !phy->ndev)
+		return -ENODEV;
+	if (!count)
+		return 0;
+
+	client = phy->i2c_dev;
+	info = nci_get_drvdata(phy->ndev);
+	if (count > NXP_NCI_I2C_MAX_PAYLOAD)
+		count = NXP_NCI_I2C_MAX_PAYLOAD;
+
+	tmp = kzalloc(count, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	mutex_lock(&phy->raw_lock);
+	if (!phy->raw_open_count) {
+		r = -ENODEV;
+		goto out;
+	}
+	if (file->f_flags & O_NONBLOCK) {
+		r = -EAGAIN;
+		goto out;
+	}
+
+	if (!READ_ONCE(phy->raw_irq_ready)) {
+		mutex_lock(&info->info_lock);
+		if (info->mode != NXP_NCI_MODE_RAW) {
+			mutex_unlock(&info->info_lock);
+			r = -ENODEV;
+			goto out;
+		}
+		if (phy->raw_irq_masked) {
+			phy->raw_irq_masked = false;
+			enable_irq(client->irq);
+		}
+		mutex_unlock(&info->info_lock);
+
+		r = wait_event_interruptible(phy->raw_wait,
+					     READ_ONCE(phy->raw_irq_ready) ||
+					     READ_ONCE(phy->raw_abort) ||
+					     !READ_ONCE(phy->raw_open_count));
+		if (r)
+			goto out;
+		if (!phy->raw_open_count) {
+			r = -ENODEV;
+			goto out;
+		}
+		if (phy->raw_abort) {
+			phy->raw_abort = false;
+			r = -EINTR;
+			goto out;
+		}
+	}
+
+	memset(tmp, 0, count);
+	WRITE_ONCE(phy->raw_irq_ready, false);
+	r = i2c_master_recv(client, tmp, count);
+	if (r < 0)
+		goto out;
+	if (r > count) {
+		r = -EIO;
+		goto out;
+	}
+	if (copy_to_user(buf, tmp, r))
+		r = -EFAULT;
+
+out:
+	mutex_unlock(&phy->raw_lock);
+	kfree(tmp);
+	return r;
+}
+
+static ssize_t nxp_nci_i2c_raw_write(struct file *file, const char __user *buf,
+				     size_t count, loff_t *offset)
+{
+	struct nxp_nci_i2c_phy *phy = file->private_data;
+	unsigned char *tmp;
+	int r;
+
+	if (!phy || !phy->ndev)
+		return -ENODEV;
+	if (!count || count > 4096)
+		return -EINVAL;
+
+	tmp = memdup_user(buf, count);
+	if (IS_ERR(tmp))
+		return PTR_ERR(tmp);
+
+	r = i2c_master_send(phy->i2c_dev, tmp, count);
+	kfree(tmp);
+	if (r < 0)
+		return r;
+	if (r != count)
+		return -EIO;
+	usleep_range(500, 1000);
+	return r;
+}
+
+static long nxp_nci_i2c_raw_ioctl(struct file *file, unsigned int cmd,
+				  unsigned long arg)
+{
+	struct nxp_nci_i2c_phy *phy = file->private_data;
+	u32 status = 0;
+	int r;
+
+	if (!phy || !phy->ndev)
+		return -ENODEV;
+
+	switch (cmd) {
+	case NXP_NCI_RAW_SET_PWR:
+		r = nxp_nci_i2c_raw_set_power(phy, arg);
+		break;
+	case NXP_NCI_RAW_ESE_SET_PWR:
+		switch (arg) {
+		case 0: /* eSE power on; SN220 shares the NFC VEN */
+			if (!gpiod_get_value_cansleep(phy->gpiod_en)) {
+				gpiod_set_value_cansleep(phy->gpiod_en, 1);
+				msleep(10);
+			}
+			r = 0;
+			break;
+		case 1: /* keep VEN up if NFC is running */
+			r = 0;
+			break;
+		case 2: /* power state */
+			r = gpiod_get_value_cansleep(phy->gpiod_en);
+			break;
+		default:
+			r = 0;
+			break;
+		}
+		break;
+	case NXP_NCI_RAW_ESE_GET_PWR:
+		r = gpiod_get_value_cansleep(phy->gpiod_en);
+		break;
+	case NXP_NCI_RAW_SET_READ_PENDING:
+		if (!arg) {
+			phy->raw_abort = true;
+			phy->raw_irq_ready = false;
+			wake_up_interruptible_all(&phy->raw_wait);
+		} else {
+			phy->raw_abort = false;
+		}
+		r = 0;
+		break;
+	case NXP_NCI_RAW_GET_GPIO_STATUS:
+		if (put_user(status, (u32 __user *)arg))
+			r = -EFAULT;
+		else
+			r = 0;
+		break;
+	case NXP_NCI_RAW_GET_PLATFORM_TYPE:
+		r = 0;
+		break;
+	case NXP_NCI_RAW_GET_IRQ_STATE:
+		r = READ_ONCE(phy->raw_irq_ready) ? 1 : 0;
+		break;
+	default:
+		r = -ENOIOCTLCMD;
+		break;
+	}
+
+	return r;
+}
+
+static const struct file_operations nxp_nci_i2c_raw_fops = {
+	.owner = THIS_MODULE,
+	.llseek = noop_llseek,
+	.open = nxp_nci_i2c_raw_open,
+	.release = nxp_nci_i2c_raw_release,
+	.read = nxp_nci_i2c_raw_read,
+	.write = nxp_nci_i2c_raw_write,
+	.unlocked_ioctl = nxp_nci_i2c_raw_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = nxp_nci_i2c_raw_ioctl,
+#endif
+};
 
 static const struct nxp_nci_phy_ops i2c_phy_ops = {
 	.set_mode = nxp_nci_i2c_set_mode,
@@ -227,6 +554,16 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 	if (phy->hard_fault != 0)
 		goto exit_irq_handled;
 
+	if (info->mode == NXP_NCI_MODE_RAW) {
+		if (!phy->raw_irq_masked) {
+			phy->raw_irq_masked = true;
+			disable_irq_nosync(irq);
+		}
+		WRITE_ONCE(phy->raw_irq_ready, true);
+		wake_up_interruptible_all(&phy->raw_wait);
+		goto exit_irq_handled;
+	}
+
 	switch (info->mode) {
 	case NXP_NCI_MODE_NCI:
 		r = nxp_nci_i2c_nci_read(phy, &skb);
@@ -235,6 +572,7 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		r = nxp_nci_i2c_fw_read(phy, &skb);
 		break;
 	case NXP_NCI_MODE_COLD:
+	case NXP_NCI_MODE_RAW:
 		goto exit_irq_handled;
 	}
 
@@ -271,6 +609,7 @@ static irqreturn_t nxp_nci_i2c_irq_thread_fn(int irq, void *phy_id)
 		nxp_nci_fw_recv_frame(phy->ndev, skb);
 		break;
 	case NXP_NCI_MODE_COLD:
+	case NXP_NCI_MODE_RAW:
 		break;
 	}
 
@@ -310,6 +649,8 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 
 	phy->i2c_dev = client;
 	i2c_set_clientdata(client, phy);
+	mutex_init(&phy->raw_lock);
+	init_waitqueue_head(&phy->raw_wait);
 
 	r = devm_acpi_dev_add_driver_gpios(dev, acpi_nxp_nci_gpios);
 	if (r)
@@ -366,6 +707,19 @@ static int nxp_nci_i2c_probe(struct i2c_client *client)
 	if (r < 0) {
 		nfc_err(&client->dev, "Unable to register IRQ handler\n");
 		nxp_nci_remove(phy->ndev);
+		return r;
+	}
+
+	phy->raw_misc.minor = MISC_DYNAMIC_MINOR;
+	phy->raw_misc.name = "nq-nci";
+	phy->raw_misc.fops = &nxp_nci_i2c_raw_fops;
+	phy->raw_misc.parent = dev;
+	r = misc_register(&phy->raw_misc);
+	if (r < 0) {
+		nfc_err(&client->dev, "Unable to register raw NFC device\n");
+		free_irq(client->irq, phy);
+		nxp_nci_remove(phy->ndev);
+		return r;
 	}
 
 	return r;
@@ -375,8 +729,9 @@ static void nxp_nci_i2c_remove(struct i2c_client *client)
 {
 	struct nxp_nci_i2c_phy *phy = i2c_get_clientdata(client);
 
-	nxp_nci_remove(phy->ndev);
+	misc_deregister(&phy->raw_misc);
 	free_irq(client->irq, phy);
+	nxp_nci_remove(phy->ndev);
 }
 
 /*
