@@ -25,12 +25,20 @@ name: hummer
 on:
   push:
     branches: [hummer]
+    tags: ["hummer-v*"]
   workflow_dispatch:
     inputs:
       check-dts:
         description: "Only build the device trees (fast DTS check)"
         type: boolean
         default: false
+      release-tag:
+        description: "Also publish a GitHub release with this tag (workflow_dispatch only)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -181,6 +189,55 @@ jobs:
           name: hummer-mainline-${{ github.sha }}
           path: release/
           if-no-files-found: error
+
+      - name: Package public release assets
+        if: ${{ !inputs.check-dts && (github.ref_type == 'tag' || inputs.release-tag != '') }}
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release-tag }}
+        run: |
+          set -eu
+          A=release-assets
+          R=release/devices-1-hummer
+          rm -rf "$A"
+          mkdir -p "$A"
+          cp "$R/artifacts/Image" "$A/Image"
+          cp "$R/artifacts/hummer.dtb" "$A/hummer.dtb"
+          cp "$R/artifacts/kernel.config" "$A/kernel.config"
+          cp "$R/artifacts/System.map" "$A/System.map"
+          cp "$R/manifest.json" "$A/manifest.json"
+          cp release/tail.erofs "$A/tail-public.erofs"
+          tar --zstd -cf "$A/hummer-public-release-$RELEASE_TAG.tar.zst" \
+            -C release devices-1-hummer tail.erofs
+          (cd "$A" && sha256sum * > SHA256SUMS)
+          ls -lh "$A"
+
+      - name: Publish public GitHub release
+        if: ${{ !inputs.check-dts && (github.ref_type == 'tag' || inputs.release-tag != '') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release-tag }}
+        run: |
+          set -eu
+          NOTES=$(mktemp)
+          cat > "$NOTES" <<EOF
+          Hummer (OnePlus Ace 5 Pro, PKR110) mainline Linux public release.
+
+          - Kernel source: \`$GITHUB_SHA\` on \`hummer-mainline\` / \`hummer\`
+          - Public artifacts only: Image, DTB, modules, kernel config,
+            System.map, manifest, and public tail.erofs (no private camera
+            calibration, stock firmware/TA or stock-derived vendor data).
+          - Full flashable boot image and private userspace/NFC assets are
+            published in the private \`Dry-Earth/hummer-ace5pro-tuning\` release
+            with the same tag.
+          EOF
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* -R "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              -R "$GITHUB_REPOSITORY" \
+              --title "Hummer mainline $RELEASE_TAG" \
+              --notes-file "$NOTES"
+          fi
 
       - name: Upload the build log on failure
         if: failure()
